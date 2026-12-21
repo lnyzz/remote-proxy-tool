@@ -1,0 +1,154 @@
+name: Windows E2E (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      hold_seconds:
+        description: "Segundos para manter o tunel ativo ao final (inspecao no servidor; 0 = nao segurar)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-client:
+    name: Windows ${{ matrix.shell }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows PowerShell 5.1 (shell "powershell") e PowerShell 7 ("pwsh")
+          - shell: powershell
+            tag: ps51
+          - shell: pwsh
+            tag: ps7
+
+    steps:
+      - name: Setup via one-liner (convite + Iroh)
+        shell: ${{ matrix.shell }}
+        env:
+          REMOTE_PROXY_INVITE: ${{ secrets.REMOTE_PROXY_INVITE }}
+          HOST_TAG: ${{ matrix.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:REMOTE_PROXY_INVITE) {
+            throw 'Configure o secret REMOTE_PROXY_INVITE no repositorio antes de rodar este workflow.'
+          }
+          $env:COMPUTERNAME = 'GHA_WIN_' + $env:HOST_TAG
+          Write-Host "PowerShell $($PSVersionTable.PSVersion) | COMPUTERNAME=$env:COMPUTERNAME"
+          iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
+          Write-Host 'One-liner concluido.'
+
+      - name: Verify installation, autostart, SOCKS and tunnel
+        shell: ${{ matrix.shell }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:USERPROFILE '.tunnel-tool'
+          $cfgPath = Join-Path $dir 'config.json'
+          if (-not (Test-Path -LiteralPath $cfgPath)) { throw "config.json ausente em $cfgPath" }
+          $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+          Write-Host "PowerShell=$($PSVersionTable.PSVersion) user=$($cfg.ServerUser) remotePort=$($cfg.RemotePort) localPort=$($cfg.LocalSocksPort) iroh=$($cfg.IrohEndpointId)"
+
+          foreach ($name in @('tunnel.ps1', 'config.json', 'iroh-ssh.exe', 'tunnel.log')) {
+            $p = Join-Path $dir $name
+            if (-not (Test-Path -LiteralPath $p)) { throw "Arquivo ausente: $p" }
+          }
+
+          $irohPath = Join-Path $dir 'iroh-ssh.exe'
+          $irohHash = (Get-FileHash -LiteralPath $irohPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($irohHash -ne 'd50813aea4425c2113edcb889ffcc1a97f5a0d85517a35ef56114de45d8bda64') {
+            throw "SHA-256 inesperado para iroh-ssh.exe: $irohHash"
+          }
+          Write-Host "iroh-ssh.exe SHA-256 OK ($irohHash)"
+
+          $lnkPath = Join-Path ([Environment]::GetFolderPath('Startup')) 'remote-proxy-tool.lnk'
+          if (-not (Test-Path -LiteralPath $lnkPath)) { throw "Atalho de autostart ausente: $lnkPath" }
+          $ws = New-Object -ComObject WScript.Shell
+          $sc = $ws.CreateShortcut($lnkPath)
+          Write-Host "Autostart OK: $lnkPath -> $($sc.TargetPath) $($sc.Arguments)"
+          if ($sc.Arguments -notmatch 'tunnel\.ps1') { throw 'Atalho de autostart nao aponta para tunnel.ps1' }
+
+          $keyPath = Join-Path (Join-Path $env:USERPROFILE '.ssh') 'tunnel_key'
+          if (-not (Test-Path -LiteralPath $keyPath) -or -not (Test-Path -LiteralPath ($keyPath + '.pub'))) {
+            throw "Chave da maquina ausente em $keyPath"
+          }
+          $acl = & icacls.exe $keyPath
+          Write-Host ($acl -join "`n")
+          if ($LASTEXITCODE -ne 0) { throw 'icacls falhou ao consultar a chave' }
+
+          # Espera o SOCKS5 local (o setup sobe o tunel em segundo plano).
+          $deadline = (Get-Date).AddSeconds(45)
+          $ready = $false
+          while ((Get-Date) -lt $deadline) {
+            try {
+              $tcp = New-Object System.Net.Sockets.TcpClient
+              $tcp.Connect('127.0.0.1', [int]$cfg.LocalSocksPort)
+              $tcp.Close()
+              $ready = $true
+              break
+            } catch {
+              Start-Sleep -Milliseconds 500
+            }
+          }
+          $logPath = Join-Path $dir 'tunnel.log'
+          if (-not $ready) {
+            if (Test-Path -LiteralPath $logPath) { Write-Host (Get-Content -LiteralPath $logPath -Raw) }
+            throw "SOCKS local nao abriu em 127.0.0.1:$($cfg.LocalSocksPort)"
+          }
+
+          Start-Sleep -Seconds 15
+          $log = Get-Content -LiteralPath $logPath -Raw
+          Write-Host '--- tunnel.log ---'
+          Write-Host $log
+          Write-Host '--- fim tunnel.log ---'
+          if ($log -notmatch 'Proxy SOCKS5 local ativo') { throw 'Log sem SOCKS5 local ativo' }
+          if ($log -notmatch 'Transporte P2P via Iroh ativo') { throw 'Log sem transporte P2P via Iroh' }
+          if ($log -notmatch 'Conectando:') { throw 'Log sem tentativa de conexao SSH' }
+          if ($log -match 'Conexao encerrada') { throw 'SSH encerrou a conexao (tunel nao ficou ativo)' }
+
+          $sshPidPath = Join-Path $dir 'ssh.pid'
+          if (-not (Test-Path -LiteralPath $sshPidPath)) { throw 'ssh.pid ausente' }
+          $sshPid = [int]((Get-Content -LiteralPath $sshPidPath -Raw).Trim())
+          $null = Get-Process -Id $sshPid -ErrorAction Stop
+          Write-Host "SSH vivo: PID=$sshPid"
+
+          $sshLogPath = Join-Path $dir 'ssh.log'
+          if (Test-Path -LiteralPath $sshLogPath) {
+            Write-Host '--- ssh.log (tail) ---'
+            Write-Host ((Get-Content -LiteralPath $sshLogPath -Tail 15) -join "`n")
+          }
+
+          $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dir 'tunnel.ps1') -Status
+          if ($LASTEXITCODE -ne 0) { throw 'tunnel.ps1 -Status retornou erro' }
+
+          $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+          if (-not (Test-Path -LiteralPath $curl)) { $curl = (Get-Command curl.exe -ErrorAction Stop).Source }
+          $ip = & $curl -sS --max-time 30 --socks5-hostname "127.0.0.1:$($cfg.LocalSocksPort)" https://api.ipify.org
+          if ($LASTEXITCODE -ne 0 -or -not $ip) { throw "Teste HTTPS pelo SOCKS local falhou (exit=$LASTEXITCODE)" }
+          Write-Host "SOCKS_LOCAL_EGRESS_IP=$($ip.Trim())"
+
+          Write-Host "TUNNEL_VERIFIED user=$($cfg.ServerUser) remotePort=$($cfg.RemotePort) localPort=$($cfg.LocalSocksPort)"
+
+      - name: Hold tunnel for server-side inspection
+        if: ${{ inputs.hold_seconds != '0' && inputs.hold_seconds != '' }}
+        shell: ${{ matrix.shell }}
+        env:
+          HOLD_SECONDS: ${{ inputs.hold_seconds }}
+        run: |
+          $seconds = [int]$env:HOLD_SECONDS
+          Write-Host "Mantendo o tunel ativo por $seconds segundos para inspecao no servidor..."
+          Start-Sleep -Seconds $seconds
+
+      - name: Stop client tunnel
+        if: always()
+        shell: pwsh
+        run: |
+          $tunnel = Join-Path $env:USERPROFILE '.tunnel-tool\tunnel.ps1'
+          if (Test-Path -LiteralPath $tunnel) {
+            try { & $tunnel -Stop -Quiet } catch { Write-Host $_ }
+            Write-Host 'Tunel do cliente encerrado.'
+          }
