@@ -31,6 +31,8 @@ ENROLL_LIB_DIR="/usr/local/lib/remote-proxy"
 ENROLL_SERVER_PY="$ENROLL_LIB_DIR/enroll_server.py"
 ENROLL_SERVICE_NAME="remote-proxy-enroll.service"
 DEFAULT_ENROLL_PORT=8443
+DEFAULT_MAX_HOSTS=10
+MAX_HOSTS_CAP=1000
 ENROLL_SSH_USER="rpenroll"
 ENROLL_SSH_KEY="$ENROLL_DIR/enroll_ssh_key"
 ENROLL_SSH_PUB="$ENROLL_DIR/enroll_ssh_key.pub"
@@ -620,6 +622,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ENROLL_PORT = int(os.environ.get("ENROLL_PORT", "8443"))
 ENROLL_BIND = os.environ.get("ENROLL_BIND", "127.0.0.1")
+try:
+    ENROLL_MAX_HOSTS = int(os.environ.get("ENROLL_MAX_HOSTS", "10"))
+except ValueError:
+    ENROLL_MAX_HOSTS = 10
+if ENROLL_MAX_HOSTS < 1:
+    ENROLL_MAX_HOSTS = 1
 ENROLL_TOKEN = os.environ.get("ENROLL_TOKEN", "")
 ENROLL_CERT = os.environ.get("ENROLL_CERT", "/etc/tunnel-tool/enroll/cert.pem")
 ENROLL_KEY = os.environ.get("ENROLL_KEY", "/etc/tunnel-tool/enroll/key.pem")
@@ -666,6 +674,17 @@ def read_conf(path):
     except OSError:
         return None
     return conf
+
+
+def registry_host_count():
+    try:
+        return sum(
+            1
+            for name in os.listdir(ENROLL_REGISTRY_DIR)
+            if name.startswith("tun_") and name.endswith(".conf")
+        )
+    except OSError:
+        return 0
 
 
 def choose_hostname(base, client_id, pubkey_blob):
@@ -851,6 +870,21 @@ class EnrollHandler(BaseHTTPRequestHandler):
         try:
             with _provision_lock:
                 hostname = choose_hostname(base, client_id, pubkey_blob)
+                existing_conf = os.path.join(
+                    ENROLL_REGISTRY_DIR, username_for(hostname) + ".conf"
+                )
+                # O limite vale para novas maquinas; uma maquina ja cadastrada
+                # (mesmo client_id/chave) continua podendo se re-registrar e
+                # rotacionar a propria chave mesmo com o limite atingido.
+                if not os.path.exists(existing_conf) and registry_host_count() >= ENROLL_MAX_HOSTS:
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "limite de maquinas cadastradas atingido (%d)" % ENROLL_MAX_HOSTS,
+                        },
+                    )
+                    return
                 username, port = run_add(hostname, pubkey)
                 if not re.match(r"^tun_[a-z0-9_]+$", username):
                     raise RuntimeError("nome de usuario retornado pelo servidor e invalido")
@@ -952,6 +986,22 @@ resolve_enroll_port() {
     echo "$port"
 }
 
+validate_max_hosts() {
+    local value="$1"
+    if ! [[ "$value" =~ ^[0-9]+$ ]] || (( value < 1 || value > MAX_HOSTS_CAP )); then
+        die "limite de maquinas invalido: $value (use um numero entre 1 e $MAX_HOSTS_CAP)."
+    fi
+    echo "$value"
+}
+
+resolve_max_hosts() {
+    local value="${REMOTE_PROXY_MAX_HOSTS:-$(get_env_value "$ENROLL_ENV" ENROLL_MAX_HOSTS || true)}"
+    if [[ -z "$value" ]]; then
+        value="$DEFAULT_MAX_HOSTS"
+    fi
+    validate_max_hosts "$value"
+}
+
 install_enroll_ssh_user() {
     local port="$1" nologin home_dir ssh_dir auth pub_content key_line
     nologin="$(find_nologin)"
@@ -1014,9 +1064,10 @@ rotate_enroll_ssh_key() {
 }
 
 install_enrollment() {
-    local ssh_port="$1" port="$2" bind="$3" iroh_id="${4:-}"
+    local ssh_port="$1" port="$2" bind="$3" iroh_id="${4:-}" max_hosts="${5:-$DEFAULT_MAX_HOSTS}"
     local python_bin openssl_bin cert key fp token host orig_host
 
+    validate_max_hosts "$max_hosts" >/dev/null
     if ! [[ "$bind" =~ ^[A-Za-z0-9.:_-]+$ ]]; then
         die "endereco de bind da inscricao invalido: $bind"
     fi
@@ -1070,6 +1121,7 @@ ENROLL_SSH_PORT=$ssh_port
 ENROLL_REGISTRY_DIR=$REGISTRY_DIR
 ENROLL_CLI=/usr/local/bin/remote-proxy
 ENROLL_IROH_ID=$iroh_id
+ENROLL_MAX_HOSTS=$max_hosts
 EOF
     cat "$tmp" > "$ENROLL_ENV"
     rm -f "$tmp"
@@ -1177,6 +1229,7 @@ Inscricao automatica de maquinas Windows (P2P via Iroh):
   Gerenciar / rotacionar o convite:
       sudo remote-proxy list
       sudo remote-proxy invite --rotate
+      sudo remote-proxy invite --rotate --keep maq1,maq2
 EOF
         return 0
     fi
@@ -1198,19 +1251,84 @@ Inscricao automatica de maquinas Windows (modo direto HTTPS):
   Gerenciar / rotacionar o convite:
       sudo remote-proxy list
       sudo remote-proxy invite --rotate
+      sudo remote-proxy invite --rotate --keep maq1,maq2
 EOF
+}
+
+registry_conf_hostname() {
+    local file="$1" h
+    h="$(awk -F= '$1 == "HOSTNAME" { print substr($0, index($0, "=") + 1); exit }' "$file" 2>/dev/null || true)"
+    h="${h%$'\r'}"
+    if [[ -z "$h" ]]; then
+        h="$(basename "$file" .conf)"
+    fi
+    printf '%s' "$h"
+}
+
+resolve_registry_target() {
+    local target="${1:-}" f h u b
+    target="${target//[[:space:]]/}"
+    [[ -n "$target" ]] || return 1
+    [[ -d "$REGISTRY_DIR" ]] || return 1
+    shopt -s nullglob
+    local files=("$REGISTRY_DIR"/*.conf)
+    shopt -u nullglob
+    for f in "${files[@]}"; do
+        h="$(registry_conf_hostname "$f")"
+        u="$(awk -F= '$1 == "USERNAME" { print substr($0, index($0, "=") + 1); exit }' "$f" 2>/dev/null || true)"
+        u="${u%$'\r'}"
+        b="$(basename "$f" .conf)"
+        if [[ "${h,,}" == "${target,,}" || "${u,,}" == "${target,,}" || "${b,,}" == "${target,,}" ]]; then
+            printf '%s' "$h"
+            return 0
+        fi
+    done
+    return 1
+}
+
+list_registry_hostnames() {
+    local f
+    [[ -d "$REGISTRY_DIR" ]] || return 0
+    shopt -s nullglob
+    local files=("$REGISTRY_DIR"/*.conf)
+    shopt -u nullglob
+    for f in "${files[@]}"; do
+        registry_conf_hostname "$f"
+        printf '\n'
+    done
 }
 
 cmd_invite() {
     require_root
-    local rotate=0 host="" arg
+    local rotate=0 host="" arg max_hosts="" spec part canonical h
+    local -a keep_specs=() revoke_specs=() keep_hosts=() revoke_hosts=() all_hosts=() to_remove=() parts=()
+    local -A seen_keep=() seen_revoke=() keep_set=()
+
     while (( $# > 0 )); do
         arg="$1"
         shift
         case "$arg" in
             --rotate|rotate) rotate=1 ;;
+            --keep|--manter)
+                (( $# > 0 )) || die "faltou a lista de maquinas apos $arg."
+                keep_specs+=("$1")
+                shift
+                ;;
+            --keep=*) keep_specs+=("${arg#*=}") ;;
+            --revoke|--remover)
+                (( $# > 0 )) || die "faltou a lista de maquinas apos $arg."
+                revoke_specs+=("$1")
+                shift
+                ;;
+            --revoke=*) revoke_specs+=("${arg#*=}") ;;
+            --max-hosts|--limite)
+                (( $# > 0 )) || die "faltou o numero de maquinas apos $arg."
+                max_hosts="$1"
+                shift
+                ;;
+            --max-hosts=*) max_hosts="${arg#*=}" ;;
             -h|--help)
-                say "uso: remote-proxy invite [--rotate] [host]"
+                say "uso: remote-proxy invite [--rotate] [--keep h1,h2 | --revoke h3] [--max-hosts N] [host]"
                 return 0
                 ;;
             -*)
@@ -1220,13 +1338,80 @@ cmd_invite() {
                 if [[ -z "$host" ]]; then
                     host="$arg"
                 else
-                    die "uso: remote-proxy invite [--rotate] [host]"
+                    die "uso: remote-proxy invite [--rotate] [--keep h1,h2 | --revoke h3] [--max-hosts N] [host]"
                 fi
                 ;;
         esac
     done
 
     [[ -s "$ENROLL_ENV" ]] || die "servico de inscricao nao configurado; rode: sudo remote-proxy setup"
+    if (( ${#keep_specs[@]} > 0 && ${#revoke_specs[@]} > 0 )); then
+        die "use --keep ou --revoke, nao os dois juntos."
+    fi
+    if (( (${#keep_specs[@]} > 0 || ${#revoke_specs[@]} > 0) && ! rotate )); then
+        die "--keep/--revoke devem ser usados junto com --rotate."
+    fi
+    if [[ -n "$max_hosts" ]]; then
+        max_hosts="$(validate_max_hosts "$max_hosts")"
+    fi
+
+    # Resolve e valida todas as selecoes ANTES de alterar token/chave/servico.
+    if (( ${#keep_specs[@]} > 0 )); then
+        for spec in "${keep_specs[@]}"; do
+            parts=()
+            IFS=',' read -r -a parts <<< "$spec"
+            local found_any=0
+            for part in "${parts[@]}"; do
+                part="${part//[[:space:]]/}"
+                [[ -n "$part" ]] || continue
+                found_any=1
+                canonical="$(resolve_registry_target "$part")" \
+                    || die "maquina nao encontrada no registro: $part (nada foi alterado)."
+                if [[ -z "${seen_keep[$canonical]+x}" ]]; then
+                    seen_keep["$canonical"]=1
+                    keep_hosts+=("$canonical")
+                fi
+            done
+            (( found_any )) || die "lista de --keep vazia."
+        done
+    fi
+    if (( ${#revoke_specs[@]} > 0 )); then
+        for spec in "${revoke_specs[@]}"; do
+            parts=()
+            IFS=',' read -r -a parts <<< "$spec"
+            local found_any=0
+            for part in "${parts[@]}"; do
+                part="${part//[[:space:]]/}"
+                [[ -n "$part" ]] || continue
+                found_any=1
+                canonical="$(resolve_registry_target "$part")" \
+                    || die "maquina nao encontrada no registro: $part (nada foi alterado)."
+                if [[ -z "${seen_revoke[$canonical]+x}" ]]; then
+                    seen_revoke["$canonical"]=1
+                    revoke_hosts+=("$canonical")
+                fi
+            done
+            (( found_any )) || die "lista de --revoke vazia."
+        done
+    fi
+
+    if (( ${#keep_hosts[@]} > 0 )); then
+        for h in "${keep_hosts[@]}"; do
+            keep_set["$h"]=1
+        done
+        while IFS= read -r h; do
+            [[ -n "$h" ]] || continue
+            all_hosts+=("$h")
+        done < <(list_registry_hostnames)
+        for h in "${all_hosts[@]}"; do
+            if [[ -z "${keep_set[$h]+x}" ]]; then
+                to_remove+=("$h")
+            fi
+        done
+    elif (( ${#revoke_hosts[@]} > 0 )); then
+        to_remove=("${revoke_hosts[@]}")
+    fi
+
     if (( rotate )); then
         local new_token iroh_id enroll_port
         new_token="$(generate_enroll_token)"
@@ -1238,6 +1423,26 @@ cmd_invite() {
                 || warn "nao foi possivel rotacionar a chave SSH de inscricao."
         fi
         say "Token de inscricao rotacionado (convites antigos nao funcionam mais)."
+        if [[ -n "$iroh_id" ]]; then
+            say "Chave SSH de inscricao rotacionada (sessoes rpenroll encerradas)."
+        fi
+    fi
+    if [[ -n "$max_hosts" ]]; then
+        set_env_value "$ENROLL_ENV" ENROLL_MAX_HOSTS "$max_hosts"
+        say "Limite de maquinas cadastradas atualizado para $max_hosts."
+    fi
+    if (( ${#keep_hosts[@]} > 0 )); then
+        say "Maquinas mantidas: ${keep_hosts[*]}"
+        if (( ${#to_remove[@]} == 0 )); then
+            say "Nenhuma maquina precisou ser removida."
+        fi
+    fi
+    if (( ${#to_remove[@]} > 0 )); then
+        for h in "${to_remove[@]}"; do
+            cmd_remove "$h"
+        done
+    fi
+    if (( rotate )) || [[ -n "$max_hosts" ]]; then
         restart_enroll_service || true
     fi
     if [[ -n "$host" ]]; then
@@ -1261,8 +1466,9 @@ cmd_setup() {
     ensure_group
     install_self
 
-    local port enroll_port bind iroh_status cli_status ips fw_note
+    local port enroll_port max_hosts bind iroh_status cli_status ips fw_note
     enroll_port="$(resolve_enroll_port)"
+    max_hosts="$(resolve_max_hosts)"
     install_sshd_config "$enroll_port"
     reload_sshd_service
 
@@ -1281,7 +1487,7 @@ cmd_setup() {
     else
         bind="0.0.0.0"
     fi
-    install_enrollment "$port" "$enroll_port" "$bind" "${IROH_ENDPOINT_ID:-}"
+    install_enrollment "$port" "$enroll_port" "$bind" "${IROH_ENDPOINT_ID:-}" "$max_hosts"
 
     fw_note="SSH ${port}/tcp"
     if [[ "$bind" == "127.0.0.1" ]]; then
@@ -1310,6 +1516,7 @@ cmd_setup() {
  IP local detectado : ${ips:-nao detectado}
  Iroh P2P           : $iroh_status
  Inscricao HTTPS    : ${bind}:${enroll_port}
+ Limite de maquinas: $max_hosts
 ============================================================
 
  Proximos passos:
@@ -1630,7 +1837,8 @@ Uso: remote-proxy <comando> [args]
 
 Comandos:
   setup                                      Configura o servidor (sshd, firewall, CLI, Iroh P2P, inscricao HTTPS)
-  invite [--rotate] [host]                   Mostra a linha de auto-registro para o Windows (rotaciona tambem token/chave)
+  invite [--rotate] [--keep h1,h2 | --revoke h3] [--max-hosts N] [host]
+                                             Mostra/rotaciona o convite e gerencia maquinas mantidas/revogadas
   add <hostname> [porta|auto] [pubkey|-]     Provisiona uma maquina Windows manualmente (fallback sem inscricao)
   list                                       Lista maquinas e status online/offline
   remove <hostname|usuario>                  Remove uma maquina provisionada
@@ -1639,6 +1847,9 @@ Exemplos:
   sudo remote-proxy setup
   sudo remote-proxy invite
   sudo remote-proxy invite --rotate
+  sudo remote-proxy invite --rotate --keep notebook-casa,pc-trabalho
+  sudo remote-proxy invite --rotate --revoke pc-antigo
+  sudo remote-proxy invite --max-hosts 20
   sudo remote-proxy add notebook-casa auto /tmp/notebook-casa_key.pub
   sudo remote-proxy add pc-trabalho 10002 -
   sudo remote-proxy list

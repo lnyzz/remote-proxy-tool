@@ -101,6 +101,43 @@ chave de inscrição antiga é recusada pelo `sshd`. As máquinas **já
 registradas** continuam funcionando, pois usam as próprias chaves
 `tunnel_key` em `authorized_keys`, não o convite.
 
+### Rotacionar mantendo algumas máquinas e removendo outras
+
+Use `--keep` (manter) ou `--revoke` (remover) junto com `--rotate`:
+
+```bash
+# Mantém apenas maq1 e maq2; qualquer outra máquina registrada é removida
+sudo remote-proxy invite --rotate --keep maq1,maq2
+
+# Remove apenas maq3; as demais continuam registradas
+sudo remote-proxy invite --rotate --revoke maq3
+```
+
+- As máquinas mantidas continuam com a mesma chave, porta e túnel ativo
+  (o `rpenroll` é encerrado, mas os usuários `tun_*` não são tocados).
+- As máquinas deixadas de fora são removidas via `remote-proxy remove`
+  (túnel encerrado, usuário SSH, home e registro apagados).
+- Aceita hostname lógico, nome de usuário (`tun_*`) ou o nome do arquivo de
+  registro; a lista pode ser separada por vírgulas ou repetindo a opção.
+- `--keep` e `--revoke` são mutuamente exclusivos e exigem `--rotate`.
+- Se algum nome da lista não existir, o comando aborta sem alterar token,
+  chave ou máquinas.
+
+### Limite máximo de máquinas cadastradas
+
+O `/enroll` limita novos cadastros a `ENROLL_MAX_HOSTS` (padrão 10, faixa
+1–1000), protegendo contra uso do convite para criar usuários/portas em
+massa. Máquinas já cadastradas (mesmo `client_id` ou chave pública) ainda
+podem se re-registrar e rotacionar a própria chave com o limite atingido.
+
+```bash
+sudo remote-proxy invite --max-hosts 20
+```
+
+Isso altera apenas o limite (não rotaciona o convite nem desconecta
+máquinas). O valor também pode ser definido no próximo setup com
+`REMOTE_PROXY_MAX_HOSTS=20 sudo remote-proxy setup`.
+
 ## Rotacionar a chave de uma máquina
 
 Role a chave de uma máquina específica (mantendo a mesma porta):
@@ -135,6 +172,9 @@ máquina é preservada se você não a apagar).
 - Use sempre `ed25519` (mais rápido e seguro que RSA para esse uso).
 - Nunca reaproveite arquivos `.pub`/privada entre máquinas diferentes.
 - Trate o convite como segredo: ele contém o token e a chave de inscrição.
+- Mantenha o limite de máquinas adequado ao seu uso (`invite --max-hosts N`)
+  e, se o convite vazar, rode `invite --rotate` (com `--keep`/`--revoke` se
+  quiser descartar máquinas não autorizadas sem afetar as demais).
 - Se uma máquina for formatada/vendida/comprometida, rode no servidor:
   ```bash
   sudo remote-proxy remove <hostname>

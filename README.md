@@ -119,7 +119,7 @@ Arquivos criados no servidor:
 
 | Caminho | Conteúdo |
 |---|---|
-| `/etc/tunnel-tool/enroll/enroll.env` | porta, bind, token, host, fingerprint e Endpoint Iroh (modo 600) |
+| `/etc/tunnel-tool/enroll/enroll.env` | porta, bind, token, host, fingerprint, limite de máquinas e Endpoint Iroh (modo 600) |
 | `/etc/tunnel-tool/enroll/cert.pem`, `key.pem` | certificado TLS autoassinado e chave |
 | `/etc/tunnel-tool/enroll/enroll_ssh_key`, `.pub` | chave SSH do usuário restrito de inscrição `rpenroll` (privada modo 600) |
 | `/etc/tunnel-tool/iroh/irohssh_ed25519*` | identidade persistente do nó Iroh (Endpoint ID estável) |
@@ -177,8 +177,8 @@ computador recebem sufixo (`winclient_2`, ...) e porta própria.
 
 ### Rotacionar o convite
 
-O convite contém o token e a chave SSH de inscrição (root). Se ele vazar
-ou você quiser invalidar convites antigos:
+O convite contém o token e a chave SSH de inscrição (restrita a
+`127.0.0.1:8443`). Se ele vazar ou você quiser invalidar convites antigos:
 
 ```bash
 sudo remote-proxy invite --rotate
@@ -193,6 +193,51 @@ não o convite).
 
 > **Atenção:** como a chave de inscrição é rotacionada, para cadastrar uma
 > nova máquina ou reconfigurar uma existente você precisa do convite novo.
+
+#### Rotação seletiva (manter algumas máquinas e remover outras)
+
+Junto com `--rotate`, você pode escolher quais máquinas continuam
+registradas. As mantidas **não perdem a chave, a porta nem o túnel ativo**;
+as deixadas de fora são removidas (túnel encerrado, usuário SSH, home e
+registro apagados).
+
+```bash
+# Exemplo: tem 3 máquinas (maq1, maq2, maq3) e quer manter 2
+sudo remote-proxy invite --rotate --keep maq1,maq2
+# (maq3 é removida; também aceita usuário tun_maq3 ou sufixos)
+
+# Ou explicitamente remova só as indesejadas, mantendo o resto
+sudo remote-proxy invite --rotate --revoke maq3
+```
+
+- `--keep` / `--manter` recebe uma lista separada por vírgulas (ou repita a
+  opção) e remove todas as máquinas registradas que não estejam na lista.
+- `--revoke` / `--remover` recebe uma lista e remove apenas essas máquinas.
+- `--keep` e `--revoke` não podem ser usados juntos, e exigem `--rotate`.
+- As máquinas mantidas continuam registradas e conectadas; para que uma
+  máquina removida volte, rode o setup nela com um convite válido (nova
+  porta será escolhida se a antiga tiver sido liberada).
+- A validação das listas acontece **antes** de rotacionar token/chave: se
+  algum nome não existir, nada é alterado.
+
+#### Limite máximo de máquinas
+
+Por padrão o servidor aceita até **10 máquinas cadastradas**
+(`ENROLL_MAX_HOSTS=10`). O limite protege contra alguém com o convite criar
+usuários/portas em massa. Uma máquina já cadastrada continua podendo
+re-inscrever/rotacionar a própria chave mesmo com o limite atingido; o
+limite vale para novos cadastros.
+
+```bash
+# Alterar o limite (1 a 1000) sem rotacionar o convite nem desconectar nada
+sudo remote-proxy invite --max-hosts 20
+
+# Também pode ser definido no próximo setup
+REMOTE_PROXY_MAX_HOSTS=20 sudo remote-proxy setup
+```
+
+Ao atingir o limite, o `/enroll` responde HTTP 403
+(`limite de maquinas cadastradas atingido (N)`) para máquinas novas.
 
 Para trocar o host mostrado no convite do modo direto (ex.: usar um
 domínio):
@@ -283,7 +328,7 @@ notebook-casa        tun_notebookcasa     10002    127.0.0.1:10002 offline
 
 ```bash
 sudo remote-proxy remove <hostname|usuario>
-sudo remote-proxy invite [--rotate] [host]
+sudo remote-proxy invite [--rotate] [--keep h1,h2 | --revoke h3] [--max-hosts N] [host]
 sudo remote-proxy add <hostname> [porta|auto] [arquivo.pub|-]
 sudo remote-proxy setup        # reaplicar/atualizar config do servidor
 ```
@@ -335,6 +380,7 @@ Get-Content "$env:USERPROFILE\.tunnel-tool\tunnel.log" -Tail 30
 | `REMOTE_PROXY_ENROLL_BIND` (servidor) | força o endereço de bind da inscrição (`127.0.0.1` ou `0.0.0.0`) |
 | `REMOTE_PROXY_ENROLL_HOST` (servidor) | host/IP mostrado no convite do modo direto |
 | `REMOTE_PROXY_ENROLL_PORT` (servidor) | porta do HTTPS de inscrição (padrão `8443`) |
+| `REMOTE_PROXY_MAX_HOSTS` (servidor) | limite de máquinas cadastradas no próximo `setup` (padrão `10`; 1 a 1000) |
 
 No modo convite, host, porta SSH, usuário e porta remota vêm do servidor;
 use `-LocalSocksPort` se a porta `1080` já estiver em uso no Windows.
@@ -380,6 +426,14 @@ Se publicar em outro usuário/repositório/branch, troque:
 - O endpoint de inscrição só aceita uma chave pública em formato válido,
   deriva o hostname/usuário com validação e chama o `remote-proxy add`;
   nunca executa conteúdo enviado pelo cliente.
+- O cadastro de novas máquinas é limitado por `ENROLL_MAX_HOSTS` (padrão
+  10, máximo 1000); o limite pode ser ajustado com `invite --max-hosts N`.
+  Máquinas já cadastradas podem rotacionar a própria chave mesmo com o
+  limite atingido.
+- `invite --rotate` invalida token e chave de inscrição antigos sem
+  desconectar as máquinas mantidas; `--keep`/`--revoke` permitem escolher
+  quais continuam registradas e removem as demais (encerrando seus túneis e
+  apagando usuário/home/registro).
 - Usuário SSH de cada máquina restrito via `authorized_keys`:
   `restrict,port-forwarding,permitlisten="localhost:<porta>"` — sem shell,
   sem SFTP, sem exec, e só pode abrir a porta autorizada.
@@ -406,8 +460,10 @@ Se publicar em outro usuário/repositório/branch, troque:
   rede, a conexão P2P pode falhar temporariamente e o cliente tenta
   reconectar a cada ~10 s.
 - O convite é compartilhado entre as máquinas que você registrar; quem tiver
-  o convite consegue criar usuários SSH restritos até você rodar
-  `sudo remote-proxy invite --rotate`. Trate o convite como segredo.
+  o convite consegue criar usuários SSH restritos até atingir o limite de
+  máquinas cadastradas (padrão 10) ou você rodar
+  `sudo remote-proxy invite --rotate`. Trate o convite como segredo e ajuste
+  o limite com `sudo remote-proxy invite --max-hosts N` se precisar.
 - Se duas máquinas diferentes usarem o mesmo nome de computador, a segunda
   recebe sufixo (`_2`, `_3`, ...) automaticamente.
 - `fail2ban` no servidor é recomendado para mitigar brute-force no SSH.
