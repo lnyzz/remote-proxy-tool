@@ -426,8 +426,6 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
-#pragma warning disable SYSLIB0014 // ServicePointManager obsoleto a partir do .NET 9; mantido de proposito (pinning de certificado via HttpWebRequest)
-
 namespace RemoteProxyTool
 {
     public static class PinnedHttp
@@ -499,8 +497,6 @@ namespace RemoteProxyTool
         }
     }
 }
-
-#pragma warning restore SYSLIB0014
 '@
 
 function Invoke-EnrollRequest {
@@ -511,7 +507,9 @@ function Invoke-EnrollRequest {
         [string]$Body
     )
     if (-not ('RemoteProxyTool.PinnedHttp' -as [type])) {
-        Add-Type -TypeDefinition $script:PinnedHttpSource -Language CSharp -ErrorAction Stop
+        # PS 7 (.NET 9+) marca HttpWebRequest/ServicePointManager como obsoletos (SYSLIB0014).
+        # -IgnoreWarnings em vez de #pragma: o C# 5 do PS 5.1 so aceita codigo numerico.
+        Add-Type -TypeDefinition $script:PinnedHttpSource -Language CSharp -IgnoreWarnings -WarningAction SilentlyContinue -ErrorAction Stop
     }
     return [RemoteProxyTool.PinnedHttp]::PostJson($Url, $Token, $Body, $Fingerprint)
 }
