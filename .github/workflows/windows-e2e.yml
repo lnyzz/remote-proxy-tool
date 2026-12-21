@@ -13,37 +13,55 @@ permissions:
 
 jobs:
   windows-client:
-    name: Windows ${{ matrix.shell }}
+    name: Windows ${{ matrix.name }}
     runs-on: windows-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Windows PowerShell 5.1 (shell "powershell") e PowerShell 7 ("pwsh")
-          - shell: powershell
+          - name: Windows PowerShell 5.1
+            shell: ps51
             tag: ps51
-          - shell: pwsh
+          - name: PowerShell 7
+            shell: pwsh
             tag: ps7
 
     steps:
       - name: Setup via one-liner (convite + Iroh)
-        shell: ${{ matrix.shell }}
+        shell: pwsh
         env:
           REMOTE_PROXY_INVITE: ${{ secrets.REMOTE_PROXY_INVITE }}
+          TARGET_SHELL: ${{ matrix.shell }}
           HOST_TAG: ${{ matrix.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not $env:REMOTE_PROXY_INVITE) {
             throw 'Configure o secret REMOTE_PROXY_INVITE no repositorio antes de rodar este workflow.'
           }
+
+          # Executa o one-liner na shell alvo (PS 5.1 ou PS 7), como o usuario faria.
+          $setupScript = Join-Path $env:RUNNER_TEMP 'windows-e2e-setup.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
           $env:COMPUTERNAME = 'GHA_WIN_' + $env:HOST_TAG
           Write-Host "PowerShell $($PSVersionTable.PSVersion) | COMPUTERNAME=$env:COMPUTERNAME"
           iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
           Write-Host 'One-liner concluido.'
+          '@ | Set-Content -LiteralPath $setupScript -Encoding UTF8
+
+          if ($env:TARGET_SHELL -eq 'ps51') {
+            $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            & $psExe -NoProfile -ExecutionPolicy Bypass -File $setupScript
+          } else {
+            & (Get-Command pwsh.exe -ErrorAction Stop).Source -NoProfile -File $setupScript
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha no setup via $env:TARGET_SHELL (exit=$LASTEXITCODE)"
+          }
 
       - name: Verify installation, autostart, SOCKS and tunnel
-        shell: ${{ matrix.shell }}
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $dir = Join-Path $env:USERPROFILE '.tunnel-tool'
@@ -135,7 +153,7 @@ jobs:
 
       - name: Hold tunnel for server-side inspection
         if: ${{ inputs.hold_seconds != '0' && inputs.hold_seconds != '' }}
-        shell: ${{ matrix.shell }}
+        shell: pwsh
         env:
           HOLD_SECONDS: ${{ inputs.hold_seconds }}
         run: |
