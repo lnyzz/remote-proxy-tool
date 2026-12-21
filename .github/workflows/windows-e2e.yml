@@ -70,7 +70,7 @@ jobs:
           $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
           Write-Host "PowerShell=$($PSVersionTable.PSVersion) user=$($cfg.ServerUser) remotePort=$($cfg.RemotePort) localPort=$($cfg.LocalSocksPort) iroh=$($cfg.IrohEndpointId)"
 
-          foreach ($name in @('tunnel.ps1', 'config.json', 'iroh-ssh.exe', 'tunnel.log')) {
+          foreach ($name in @('tunnel.ps1', 'config.json', 'iroh-ssh.exe')) {
             $p = Join-Path $dir $name
             if (-not (Test-Path -LiteralPath $p)) { throw "Arquivo ausente: $p" }
           }
@@ -97,24 +97,26 @@ jobs:
           Write-Host ($acl -join "`n")
           if ($LASTEXITCODE -ne 0) { throw 'icacls falhou ao consultar a chave' }
 
-          # Espera o SOCKS5 local (o setup sobe o tunel em segundo plano).
-          $deadline = (Get-Date).AddSeconds(45)
+          # Espera o SOCKS5 local e o log (o setup sobe o tunel em segundo plano).
+          $deadline = (Get-Date).AddSeconds(60)
           $ready = $false
+          $logPath = Join-Path $dir 'tunnel.log'
           while ((Get-Date) -lt $deadline) {
             try {
               $tcp = New-Object System.Net.Sockets.TcpClient
               $tcp.Connect('127.0.0.1', [int]$cfg.LocalSocksPort)
               $tcp.Close()
-              $ready = $true
-              break
+              if (Test-Path -LiteralPath $logPath) {
+                $ready = $true
+                break
+              }
             } catch {
-              Start-Sleep -Milliseconds 500
             }
+            Start-Sleep -Milliseconds 500
           }
-          $logPath = Join-Path $dir 'tunnel.log'
           if (-not $ready) {
             if (Test-Path -LiteralPath $logPath) { Write-Host (Get-Content -LiteralPath $logPath -Raw) }
-            throw "SOCKS local nao abriu em 127.0.0.1:$($cfg.LocalSocksPort)"
+            throw "Tunel/SOCKS local nao abriu em 127.0.0.1:$($cfg.LocalSocksPort) com tunnel.log"
           }
 
           Start-Sleep -Seconds 15

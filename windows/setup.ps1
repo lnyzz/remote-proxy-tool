@@ -418,7 +418,6 @@ function ConvertFrom-Base64Url {
 }
 
 $script:PinnedHttpSource = @'
-#pragma warning disable SYSLIB0014
 using System;
 using System.IO;
 using System.Net;
