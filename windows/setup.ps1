@@ -426,6 +426,8 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
+#pragma warning disable SYSLIB0014 // ServicePointManager obsoleto a partir do .NET 9; mantido de proposito (pinning de certificado via HttpWebRequest)
+
 namespace RemoteProxyTool
 {
     public static class PinnedHttp
@@ -497,6 +499,8 @@ namespace RemoteProxyTool
         }
     }
 }
+
+#pragma warning restore SYSLIB0014
 '@
 
 function Invoke-EnrollRequest {
