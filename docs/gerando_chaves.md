@@ -1,9 +1,17 @@
-# Gerando e rotacionando uma chave SSH exclusiva por máquina
+# Gerando e rotacionando chaves
 
-Cada máquina Windows precisa de **seu próprio par de chaves**. Nunca reutilize
-a mesma chave privada em duas máquinas — se uma for comprometida, você
-revoga só aquela, sem afetar as demais. O servidor bloqueia a mesma chave
-pública em dois hosts diferentes.
+Existem três tipos de chave/identidade no `remote-proxy-tool`:
+
+1. **Chave SSH de cada máquina Windows** (`tunnel_key`): garante que cada
+   máquina só abre a porta remota autorizada para ela. Nunca reutilize a
+   mesma chave privada em duas máquinas.
+2. **Identidade Iroh do servidor** (`/etc/tunnel-tool/iroh/irohssh_ed25519*`):
+   define o Endpoint ID P2P do servidor. É persistente; não é uma senha e não
+   precisa ser trocada em uso normal.
+3. **Chave SSH de inscrição** (`/etc/tunnel-tool/enroll/enroll_ssh_key*`):
+   chave do usuário restrito `rpenroll`, usada apenas para abrir o túnel
+   local até o HTTPS de inscrição em `127.0.0.1:8443`. Fica dentro do
+   convite e é rotacionada junto com o token por `invite --rotate`.
 
 ## Opção 1 — Automático pelo setup com convite (recomendado)
 
@@ -13,7 +21,8 @@ No servidor, gere o convite:
 sudo remote-proxy invite
 ```
 
-No Windows, execute a linha mostrada (contém o token do convite):
+No Windows, execute a linha mostrada (contém o token, o Endpoint ID do Iroh
+e a chave de inscrição restrita):
 
 ```powershell
 $env:REMOTE_PROXY_INVITE='...'; iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
@@ -24,8 +33,12 @@ O setup do cliente gera automaticamente, se ainda não existir:
 - `%USERPROFILE%\.ssh\tunnel_key` — chave **privada** (fica só nesta máquina)
 - `%USERPROFILE%\.ssh\tunnel_key.pub` — chave **pública**
 
-E já envia a pública ao servidor pelo HTTPS de inscrição, que cria o usuário
-restrito e a porta exclusiva. A privada nunca sai do Windows.
+Para se registrar, o setup baixa o `iroh-ssh.exe` (checksum SHA-256
+verificado), grava a chave de inscrição do convite em um arquivo temporário
+com ACL restrita, abre um encaminhamento SSH local via P2P (`iroh-ssh proxy
+<EndpointId>`) até `127.0.0.1:8443` do servidor, envia a chave pública da
+máquina pelo HTTPS com certificado fixado e **apaga a chave temporária**.
+A chave privada `tunnel_key` nunca sai do Windows.
 
 ## Opção 2 — Manual pelo setup (sem convite)
 
@@ -35,7 +48,8 @@ Rode no Windows:
 iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
 ```
 
-ou gere a chave manualmente:
+O modo manual usa SSH direto (sem Iroh): o Windows precisa alcançar o
+`sshd` do servidor. Ou gere a chave manualmente:
 
 ```powershell
 ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\tunnel_key" -C "tunnel-notebook-casa"
@@ -48,7 +62,8 @@ sudo remote-proxy add <hostname> <porta> '<chave-publica>'
 ```
 
 Se estiver rodando o setup com PowerShell 7, o próprio script já usa a forma
-correta de passar a senha vazia; no Windows PowerShell 5.1 ele usa `'""'`.
+correta de passar argumentos vazios/com espaços; no Windows PowerShell 5.1
+ele usa a mesma regra de aspas do Windows (`ConvertTo-WinArg`).
 
 ## Opção 3 — Gerar no servidor Linux e distribuir a privada
 
@@ -65,6 +80,27 @@ Isso gera `/tmp/notebook-casa_key` (privada) e `/tmp/notebook-casa_key.pub`
 (pública). Copie a privada manualmente para o Windows em
 `%USERPROFILE%\.ssh\tunnel_key` e depois **apague a cópia da privada do servidor**.
 
+## Rotacionar o convite (token + chave de inscrição)
+
+Se o convite vazar ou você quiser invalidar convites antigos:
+
+```bash
+sudo remote-proxy invite --rotate
+```
+
+O comando:
+
+- gera um token novo em `/etc/tunnel-tool/enroll/enroll.env`;
+- gera um novo par de chaves `enroll_ssh_key*` para `rpenroll` e substitui a
+  chave em `authorized_keys` (sessões `rpenroll` ativas são encerradas);
+- reinicia o serviço de inscrição para carregar o token novo;
+- mostra um convite novo.
+
+Convites antigos deixam de funcionar: o token antigo recebe HTTP 403 e a
+chave de inscrição antiga é recusada pelo `sshd`. As máquinas **já
+registradas** continuam funcionando, pois usam as próprias chaves
+`tunnel_key` em `authorized_keys`, não o convite.
+
 ## Rotacionar a chave de uma máquina
 
 Role a chave de uma máquina específica (mantendo a mesma porta):
@@ -74,21 +110,38 @@ Role a chave de uma máquina específica (mantendo a mesma porta):
    Remove-Item "$env:USERPROFILE\.ssh\tunnel_key*" -Force
    Stop-Process -Name ssh -ErrorAction SilentlyContinue
    ```
-2. Rode o setup novamente com o convite (ou copie a nova chave pública e use
-   `sudo remote-proxy add <hostname> <porta> '<nova-chave>'` no servidor).
+2. Rode o setup novamente com um **convite válido** (se o anterior foi
+   rotacionado, use o convite novo). Se estiver no modo manual, copie a nova
+   chave pública e use `sudo remote-proxy add <hostname> <porta> '<nova-chave>'`
+   no servidor.
 
 O servidor identifica a mesma máquina pelo `client_id` e mantém usuário/porta,
 substitui a linha em `authorized_keys` (uma única chave por máquina) e
 encerra sessões antigas desse usuário. A chave antiga deixa de funcionar.
 
+## Rotacionar a identidade Iroh do servidor
+
+O Endpoint ID é estável e só muda se você apagar
+`/etc/tunnel-tool/iroh/irohssh_ed25519*` e rodar `sudo remote-proxy setup`
+novamente. Se fizer isso, **todos os convites atuais ficam inválidos** (o
+Endpoint ID antigo some); gere um convite novo e rode o setup nas máquinas
+que ainda não estiverem registradas com a chave própria. As máquinas já
+registradas precisam atualizar o `IrohEndpointId`/`ServerHost` no
+`config.json` (ou rode o setup novamente com o convite novo; a chave da
+máquina é preservada se você não a apagar).
+
 ## Boas práticas
 
 - Use sempre `ed25519` (mais rápido e seguro que RSA para esse uso).
 - Nunca reaproveite arquivos `.pub`/privada entre máquinas diferentes.
+- Trate o convite como segredo: ele contém o token e a chave de inscrição.
 - Se uma máquina for formatada/vendida/comprometida, rode no servidor:
   ```bash
   sudo remote-proxy remove <hostname>
   ```
   Isso encerra os processos, apaga o usuário SSH, a home e o registro.
-- Se um convite vazar, rode `sudo remote-proxy invite --rotate` para invalidar
-  os convites antigos.
+- O `remote-proxy-iroh.service` guarda a identidade Iroh em
+  `/etc/tunnel-tool/iroh` (modo 700, dono `rptiroh`). Não a copie para
+  lugares públicos nem a reutilize em outra instalação.
+- Mantenha `fail2ban` (ou equivalente) ativo no servidor, principalmente se
+  a porta SSH estiver exposta para o modo direto/manual.

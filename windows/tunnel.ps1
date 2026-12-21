@@ -31,6 +31,8 @@ param(
     [int]$SshPort = 0,
     [int]$MaxRetries = -1,
     [int]$RetryDelaySeconds = 0,
+    [string]$IrohEndpointId,
+    [string]$IrohExePath,
     [string]$ConfigPath,
 
     # Encerra o tunel em execucao
@@ -463,6 +465,8 @@ if (Test-Path -LiteralPath $script:ConfigPath) {
         if ($SshPort -le 0 -and $cfg.SshPort) { $SshPort = [int]$cfg.SshPort }
         if ($MaxRetries -lt 0 -and $null -ne $cfg.MaxRetries) { $MaxRetries = [int]$cfg.MaxRetries }
         if ($RetryDelaySeconds -le 0 -and $cfg.RetryDelaySeconds) { $RetryDelaySeconds = [int]$cfg.RetryDelaySeconds }
+        if (-not $IrohEndpointId -and $cfg.IrohEndpointId) { $IrohEndpointId = [string]$cfg.IrohEndpointId }
+        if (-not $IrohExePath -and $cfg.IrohExePath) { $IrohExePath = [string]$cfg.IrohExePath }
     } catch {
         Write-Log "Falha ao ler configuracao ($($script:ConfigPath)): $_" 'WARN'
     }
@@ -506,6 +510,31 @@ if (-not $ServerHost) { throw 'Informe -ServerHost no config.json ou na linha de
 if (-not $ServerUser) { throw 'Informe -ServerUser no config.json ou na linha de comando.' }
 if ($RemotePort -le 0) { throw 'Informe -RemotePort (porta exclusiva desta maquina no servidor).' }
 if (-not (Test-Path -LiteralPath $KeyPath)) { throw "Chave privada nao encontrada em: $KeyPath" }
+
+# Transporte P2P via Iroh (quando configurado pelo convite): o ssh local usa
+# "iroh-ssh proxy <EndpointId>" como ProxyCommand, entao nao e necessario IP
+# publico nem porta SSH acessivel no servidor.
+$irohProxyCommand = ''
+if ($IrohEndpointId) {
+    $IrohEndpointId = $IrohEndpointId.Trim().ToLowerInvariant()
+    if ($IrohEndpointId -notmatch '^[0-9a-f]{64}$') {
+        throw 'IrohEndpointId invalido no config.json.'
+    }
+    if (-not $IrohExePath) {
+        $irohName = if ($script:IsWin) { 'iroh-ssh.exe' } else { 'iroh-ssh' }
+        $IrohExePath = Join-Path $script:InstallDir $irohName
+    }
+    if (-not (Test-Path -LiteralPath $IrohExePath)) {
+        $irohCmdName = if ($script:IsWin) { 'iroh-ssh.exe' } else { 'iroh-ssh' }
+        $irohCmd = Get-Command $irohCmdName -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
+        if ($irohCmd) {
+            $IrohExePath = $irohCmd.Path
+        } else {
+            throw "iroh-ssh nao encontrado em $IrohExePath. Rode o setup novamente com o convite."
+        }
+    }
+    $irohProxyCommand = '"' + $IrohExePath + '" proxy ' + $IrohEndpointId
+}
 
 $sshName = if ($script:IsWin) { 'ssh.exe' } else { 'ssh' }
 $sshCmd = Get-Command $sshName -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
@@ -557,12 +586,21 @@ $sshArgs = @(
     '-o', 'ServerAliveInterval=30',
     '-o', 'ServerAliveCountMax=3',
     '-o', 'ExitOnForwardFailure=yes',
-    '-o', 'ConnectTimeout=15',
+    '-o', 'ConnectTimeout=15'
+)
+if ($irohProxyCommand) {
+    $sshArgs += @('-o', "ProxyCommand=$irohProxyCommand")
+}
+$sshArgs += @(
     '-p', "$SshPort",
     '-i', $KeyPath,
     '-E', $script:SshErrLog,
     "$ServerUser@$ServerHost"
 )
+
+if ($irohProxyCommand) {
+    Write-Log "Transporte P2P via Iroh ativo (Endpoint $($IrohEndpointId.Substring(0,12))...)."
+}
 
 $attempt = 0
 $proc = $null

@@ -4,8 +4,12 @@ Ferramenta pessoal para usar suas próprias máquinas Windows como proxies
 SOCKS5 acessíveis a partir do seu servidor Linux, via túnel SSH reverso.
 O tráfego do proxy **sai pela conexão de internet da máquina Windows**.
 
-Sem cadastro, sem serviço de terceiros e sem porta de entrada exposta nas
-máquinas Windows.
+Funciona **sem IP público e sem port forwarding no servidor**: a conexão
+usa a rede P2P do [Iroh](https://www.iroh.computer/) (via
+[`iroh-ssh`](https://github.com/rustonbsd/iroh-ssh)), sem cadastro, login
+ou conta em serviço de terceiros. O servidor e o Windows só precisam de
+saída para a internet (UDP/QUIC). A rede Iroh usa relays públicos para
+atravessar NAT quando não há conexão direta; não é necessário criar conta.
 
 > Uso exclusivamente pessoal, nas suas próprias máquinas e redes.
 > Cada máquina usa uma chave SSH própria e só pode abrir a porta remota
@@ -19,11 +23,17 @@ máquinas Windows.
                         | túnel SSH reverso (-R)
                         v
              [Windows: SOCKS5 local 127.0.0.1:1080] --> internet da máquina Windows
+                        ^
+                        | P2P via Iroh (ProxyCommand "iroh-ssh proxy <EndpointId>")
+                        v
+                  sshd local no servidor Linux
 ```
 
 1. No Windows, o `tunnel.ps1` sobe um **proxy SOCKS5 local** em
    `127.0.0.1:1080` (implementado em C#/.NET embutido no próprio script,
    sem dependências extras) e abre **um único processo `ssh.exe`** com:
+   - `ProxyCommand` apontando para `iroh-ssh.exe proxy <EndpointId>`, que
+     conecta o `ssh.exe` ao `sshd` local do servidor pela rede P2P Iroh;
    - `-R <porta_remota>:127.0.0.1:1080` (encaminha a porta remota até o
      SOCKS5 local).
 2. No servidor, cada máquina tem um usuário SSH **restrito** (sem shell,
@@ -36,14 +46,22 @@ máquinas Windows.
 > sair pela máquina errada (pelo servidor SSH, não pelo Windows). O SOCKS5
 > local embutido garante que o egresso seja pela internet do Windows.
 
-O **auto-registro** funciona assim: o servidor expõe um pequeno serviço
-HTTPS em `https://<servidor>:8443/enroll` que só aceita requisições com um
-token de convite. O `setup.ps1` no Windows envia a chave pública e o nome
-da máquina; o servidor cria o usuário restrito, escolhe a próxima porta
-livre e devolve usuário/porta para o cliente. O cliente valida o
-certificado do servidor por **fingerprint fixado (pin)** e já grava a
-configuração e conecta. Nada precisa ser copiado nem rodado no servidor
-por máquina.
+O **auto-registro** funciona assim:
+
+- No servidor, o `iroh-ssh` roda como serviço systemd (`remote-proxy-iroh`)
+  com uma **identidade persistente** (Endpoint ID) e expõe apenas o `sshd`
+  local. O serviço HTTPS de inscrição escuta somente em `127.0.0.1:8443`.
+- O convite contém o Endpoint ID, um token e uma **chave SSH de inscrição
+  restrita** (`rpenroll`). Essa chave só pode abrir um encaminhamento local
+  para `127.0.0.1:8443`; não dá shell nem acesso a mais nada.
+- O `setup.ps1` no Windows baixa o `iroh-ssh` (com SHA-256 conferido), usa
+  essa chave temporariamente para encaminhar o HTTPS de inscrição pelo túnel
+  P2P, envia a chave pública da máquina e o nome do computador ao servidor
+  (validando o certificado por fingerprint fixado) e apaga a chave temporária.
+- O servidor cria o usuário restrito, escolhe a próxima porta livre e devolve
+  usuário/porta para o cliente. O Windows grava a configuração e conecta pelo
+  mesmo Endpoint Iroh, agora com a chave SSH exclusiva da máquina.
+- Nada precisa ser copiado nem executado no servidor por máquina.
 
 ## Estrutura
 
@@ -81,33 +99,42 @@ O `setup` faz tudo sozinho (e pode ser rodado de novo sem duplicar nada):
   dnf, yum, zypper, apk);
 - cria o grupo `tunnelusers`;
 - injeta/atualiza um bloco gerenciado no final do `/etc/ssh/sshd_config`
-  (faz backup antes e valida com `sshd -t`; se falhar, restaura o backup);
+  (faz backup antes e valida com `sshd -t`; se falhar, restaura o backup),
+  incluindo as restrições do usuário de inscrição `rpenroll`;
 - gera chaves de host que estiverem faltando (`ssh-keygen -A`);
 - habilita e inicia/recarrega o serviço `sshd` ou `ssh`;
-- libera as portas SSH e de inscrição no `ufw`/`firewalld` se algum deles
-  estiver ativo;
+- baixa o binário `iroh-ssh` v0.2.12 (x86_64 ou aarch64) com **SHA-256
+  fixado no script**, cria o usuário de sistema `rptiroh`, gera a
+  identidade persistente em `/etc/tunnel-tool/iroh` e instala o serviço
+  systemd **`remote-proxy-iroh.service`**;
+- gera certificado TLS autoassinado, token de inscrição, a chave SSH de
+  inscrição e instala o serviço systemd **`remote-proxy-enroll.service`**
+  (escutando em `127.0.0.1:8443` quando o Iroh está ativo);
+- libera somente a porta SSH no `ufw`/`firewalld` se algum deles estiver
+  ativo (a porta `8443` **não** é aberta no modo P2P);
 - instala o comando `remote-proxy` em `/usr/local/bin/remote-proxy`;
-- gera certificado TLS autoassinado, token de inscrição e instala o
-  serviço systemd **`remote-proxy-enroll.service`** (porta padrão `8443`);
 - imprime a **linha de convite** para Windows.
 
-Arquivos do serviço de inscrição no servidor:
+Arquivos criados no servidor:
 
 | Caminho | Conteúdo |
 |---|---|
-| `/etc/tunnel-tool/enroll/enroll.env` | porta, token, host, fingerprint (modo 600) |
+| `/etc/tunnel-tool/enroll/enroll.env` | porta, bind, token, host, fingerprint e Endpoint Iroh (modo 600) |
 | `/etc/tunnel-tool/enroll/cert.pem`, `key.pem` | certificado TLS autoassinado e chave |
+| `/etc/tunnel-tool/enroll/enroll_ssh_key`, `.pub` | chave SSH do usuário restrito de inscrição `rpenroll` (privada modo 600) |
+| `/etc/tunnel-tool/iroh/irohssh_ed25519*` | identidade persistente do nó Iroh (Endpoint ID estável) |
+| `/usr/local/bin/iroh-ssh` | binário `iroh-ssh` v0.2.12 (checksum verificado) |
 | `/usr/local/lib/remote-proxy/enroll_server.py` | servidor HTTPS de inscrição |
-| `/etc/systemd/system/remote-proxy-enroll.service` | unit systemd |
+| `/etc/systemd/system/remote-proxy-enroll.service` | unit systemd do HTTPS de inscrição |
+| `/etc/systemd/system/remote-proxy-iroh.service` | unit systemd do endpoint Iroh |
 | `/etc/tunnel-tool/hosts/*.conf` | registro das máquinas provisionadas |
 
-> O setup aceita `REMOTE_PROXY_ENROLL_HOST` (host/IP público que aparece no
-> convite) e `REMOTE_PROXY_ENROLL_PORT` (porta HTTPS, padrão `8443`). Ex.:
-> `sudo env REMOTE_PROXY_ENROLL_HOST=meu.dominio.com remote-proxy setup`.
-> Se o servidor estiver atrás de NAT, encaminhe também a porta de inscrição
-> (padrão `8443/tcp`) para ele, além da porta SSH.
->
 > Requer `sudo` (ou `pkexec bash /tmp/remote-proxy.sh setup`).
+>
+> Se o servidor não conseguir baixar/executar o `iroh-ssh` (por exemplo,
+> arquitetura não suportada), o setup cai automaticamente no **modo direto
+> HTTPS** (descrito abaixo), escutando a inscrição em `0.0.0.0:8443` e
+> liberando a porta no firewall.
 
 ## Instalação — Cliente Windows (automática, uma linha)
 
@@ -120,7 +147,7 @@ sudo remote-proxy invite
 Ele mostra uma linha como:
 
 ```powershell
-$env:REMOTE_PROXY_INVITE='eyJ2IjoxLCJ1Ijoi...'; iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
+$env:REMOTE_PROXY_INVITE='eyJ2IjoyLCJpIjoi...'; iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
 ```
 
 No PowerShell da máquina Windows (usuário normal, não precisa de admin),
@@ -128,43 +155,74 @@ cole e execute essa linha. O script:
 
 1. verifica o OpenSSH Client (tenta instalar o recurso do Windows se faltar);
 2. baixa/instala o `tunnel.ps1` em `%USERPROFILE%\.tunnel-tool\`;
-3. gera uma chave `ed25519` exclusiva em `%USERPROFILE%\.ssh\tunnel_key`
+3. baixa o `iroh-ssh.exe` v0.2.12 para `%USERPROFILE%\.tunnel-tool\` e
+   confere o SHA-256 fixado no script;
+4. gera uma chave `ed25519` exclusiva em `%USERPROFILE%\.ssh\tunnel_key`
    (se ainda não existir);
-4. envia a chave pública ao servidor usando o HTTPS com token e certificado
-   fixado; o servidor cria o usuário `tun_<hostname>` e escolhe a próxima
-   porta livre (`10001`, `10002`, ...);
-5. grava `config.json`, cria o atalho na pasta Startup do Windows e inicia
-   o túnel em segundo plano com **reconexão automática**;
-6. mostra o resumo com hostname, usuário, porta remota e teste rápido.
+5. usa a chave restrita de inscrição do convite para abrir um túnel local
+   via Iroh até o HTTPS de inscrição em `127.0.0.1:8443` do servidor, envia
+   a chave pública da máquina e o nome do computador (validando o
+   certificado por fingerprint fixado) e apaga a chave temporária;
+6. o servidor cria o usuário `tun_<hostname>` e escolhe a próxima porta
+   livre (`10001`, `10002`, ...);
+7. grava `config.json` (incluindo `IrohEndpointId` e `IrohExePath`), cria o
+   atalho na pasta Startup do Windows e inicia o túnel em segundo plano com
+   **reconexão automática**;
+8. mostra o resumo com hostname, usuário, porta remota e teste rápido.
 
-Pronto: **nenhum comando precisa ser executado no servidor por máquina**.
-O convite pode ser usado em várias máquinas; máquinas com o mesmo nome de
+Pronto: **nenhum comando precisa ser executado no servidor por máquina** e
+o Windows não precisa de IP público nem de porta de entrada liberada. O
+convite pode ser usado em várias máquinas; máquinas com o mesmo nome de
 computador recebem sufixo (`winclient_2`, ...) e porta própria.
 
 ### Rotacionar o convite
 
-O token fica no servidor (root) e vale até ser rotacionado. Se ele vazar
+O convite contém o token e a chave SSH de inscrição (root). Se ele vazar
 ou você quiser invalidar convites antigos:
 
 ```bash
 sudo remote-proxy invite --rotate
 ```
 
-Isso gera um token novo, reinicia o serviço de inscrição e mostra a nova
-linha. Os convites antigos passam a receber HTTP 403. As máquinas já
-registradas continuam funcionando (a autorização delas é a chave SSH em
-`authorized_keys`, não o token).
+Isso gera um token novo, **rotaciona a chave SSH de inscrição** (encerrando
+sessões `rpenroll` ativas), reinicia o serviço de inscrição e mostra a nova
+linha. Os convites antigos passam a falhar (HTTP 403 para token antigo e
+chave de inscrição recusada pelo sshd). As máquinas já registradas continuam
+funcionando (a autorização delas é a chave SSH própria em `authorized_keys`,
+não o convite).
 
-Para trocar só o host mostrado no convite (ex.: usar um domínio):
+> **Atenção:** como a chave de inscrição é rotacionada, para cadastrar uma
+> nova máquina ou reconfigurar uma existente você precisa do convite novo.
+
+Para trocar o host mostrado no convite do modo direto (ex.: usar um
+domínio):
 
 ```bash
 sudo remote-proxy invite meu.dominio.com
 ```
 
+No modo P2P Iroh o convite usa o Endpoint ID, não o host/IP do servidor.
+
+## Modo direto HTTPS (fallback, sem Iroh)
+
+Se o servidor não puder usar Iroh (ex.: arquitetura sem binário ou bloqueio
+de UDP/QUIC) e você puder expor a porta `8443/tcp` do servidor para o
+Windows, o setup usa o convite **v1** (HTTPS direto):
+
+- o serviço de inscrição escuta em `0.0.0.0:8443`;
+- o Windows envia a inscrição diretamente para
+  `https://<servidor>:8443/enroll` com token e certificado fixado;
+- o túnel SSH reverso depois conecta direto no `sshd` do servidor
+  (`host:22`), usando a chave exclusiva da máquina.
+
+Nesse modo, encaminhe/libere `8443/tcp` e a porta SSH no firewall/NAT.
+É possível forçar o endereço mostrado com `REMOTE_PROXY_ENROLL_HOST` e a
+porta com `REMOTE_PROXY_ENROLL_PORT` (padrão `8443`).
+
 ## Alternativa manual (sem o serviço de inscrição)
 
-Se preferir não usar o convite HTTPS (ou se a porta de inscrição não
-estiver acessível), rode no Windows:
+Se preferir não usar convite (ou se nem Iroh nem a porta de inscrição
+estiverem disponíveis), rode no Windows:
 
 ```powershell
 iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
@@ -172,9 +230,9 @@ iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/
 
 O script pergunta host/IP do servidor, usuário SSH (`tun_<COMPUTERNAME>`),
 porta SSH e porta remota exclusiva (ex.: `10001`), gera a chave, inicia o
-túnel em modo de reconexão e **copia para a área de transferência** o
-comando exato para autorizar a máquina. Rode esse comando uma vez no
-servidor:
+túnel em modo de reconexão (SSH direto, sem Iroh) e **copia para a área de
+transferência** o comando exato para autorizar a máquina. Rode esse comando
+uma vez no servidor:
 
 ```bash
 sudo remote-proxy add <hostname> <porta> '<chave-publica>'
@@ -194,7 +252,8 @@ sudo remote-proxy add notebook-casa auto /tmp/notebook-casa_key.pub
 ```
 
 Assim que a chave for cadastrada, o túnel conecta sozinho (o cliente já
-fica reconectando a cada ~10 s).
+fica reconectando a cada ~10 s). Nesse modo o Windows precisa conseguir
+alcançar o `sshd` do servidor (IP público/port forwarding ou VPN).
 
 ## Usando o proxy
 
@@ -251,6 +310,7 @@ Get-Content "$env:USERPROFILE\.tunnel-tool\tunnel.log" -Tail 30
 ```
 
 - Configuração: `%USERPROFILE%\.tunnel-tool\config.json`
+- Binário P2P: `%USERPROFILE%\.tunnel-tool\iroh-ssh.exe`
 - Logs: `%USERPROFILE%\.tunnel-tool\tunnel.log` e `ssh.log`
 - Autostart: atalho `remote-proxy-tool.lnk` na pasta Startup do usuário
 - Para parar o túnel: `tunnel.ps1 -Stop` (o atalho de autostart continua)
@@ -271,6 +331,10 @@ Get-Content "$env:USERPROFILE\.tunnel-tool\tunnel.log" -Tail 30
 | `-Uninstall` | para o túnel e remove o atalho de autostart |
 | `TUNNEL_SERVER_HOST`, `TUNNEL_SERVER_USER` | valores padrão do modo manual |
 | `REMOTE_PROXY_REPO` | URL base alternativa para baixar `tunnel.ps1` |
+| `REMOTE_PROXY_IROH_EXE` / `-IrohExe` | usa um `iroh-ssh` local em vez de baixar (avançado/testes; no Windows o padrão é baixar com checksum) |
+| `REMOTE_PROXY_ENROLL_BIND` (servidor) | força o endereço de bind da inscrição (`127.0.0.1` ou `0.0.0.0`) |
+| `REMOTE_PROXY_ENROLL_HOST` (servidor) | host/IP mostrado no convite do modo direto |
+| `REMOTE_PROXY_ENROLL_PORT` (servidor) | porta do HTTPS de inscrição (padrão `8443`) |
 
 No modo convite, host, porta SSH, usuário e porta remota vêm do servidor;
 use `-LocalSocksPort` se a porta `1080` já estiver em uso no Windows.
@@ -294,12 +358,25 @@ Se publicar em outro usuário/repositório/branch, troque:
 
 - Cada máquina usa uma **chave própria** (`ed25519`); chave reutilizada em
   outra máquina é recusada.
+- O binário `iroh-ssh` do servidor (x86_64/aarch64) e o `iroh-ssh.exe` do
+  Windows têm **SHA-256 fixado** nos scripts; download com checksum
+  divergente é abortado.
+- O `iroh-ssh` no servidor roda como usuário de sistema sem login
+  (`rptiroh`) e só encaminha conexões para o `sshd` local na porta SSH; não
+  expõe nenhum outro serviço.
+- O serviço de inscrição escuta apenas em `127.0.0.1:8443` no modo P2P; no
+  Windows o acesso é feito via túnel SSH local usando a chave de inscrição.
+- A chave SSH de inscrição (`rpenroll`) é restrita duas vezes:
+  `authorized_keys` com `restrict,port-forwarding,permitopen="127.0.0.1:8443"`
+  e bloco `Match User rpenroll` no `sshd_config` com `ForceCommand nologin`,
+  sem TTY/X11/agent forwarding, `AllowTcpForwarding local` e
+  `PermitOpen 127.0.0.1:8443`. Ela não abre shell nem acessa outros hosts.
 - O serviço de inscrição só aceita POST em `/enroll` com o token do convite
   (comparação em tempo constante), corpo limitado e rate limit por IP
   (20 falhas de token em 5 minutos → HTTP 429).
 - O cliente valida o certificado TLS do serviço de inscrição por
   **fingerprint SHA-256 fixado** no convite (não depende de CA pública);
-  o token não trafega sem TLS.
+  o token e a chave pública não trafegam sem TLS.
 - O endpoint de inscrição só aceita uma chave pública em formato válido,
   deriva o hostname/usuário com validação e chama o `remote-proxy add`;
   nunca executa conteúdo enviado pelo cliente.
@@ -311,20 +388,26 @@ Se publicar em outro usuário/repositório/branch, troque:
   `GatewayPorts no` garante bind apenas em loopback no servidor.
 - O script Windows nunca abre porta de entrada pública; o SOCKS5 local escuta
   apenas em `127.0.0.1` e a conexão SSH é sempre de saída.
-- A chave privada no Windows recebe ACL restrita (`icacls`).
+- A chave privada no Windows recebe ACL restrita (`icacls`); a chave
+  temporária de inscrição também é restrita e apagada ao final.
 - O setup do servidor faz backup do `sshd_config` antes de alterar e restaura
   se a validação falhar.
-- O token do convite fica em `/etc/tunnel-tool/enroll/enroll.env` (root,
-  modo 600); os scripts públicos do GitHub não contêm segredos.
+- Tokens e chaves privadas ficam somente no servidor (root, modo 600) e no
+  Windows; os scripts públicos do GitHub não contêm segredos.
 
 ## Limitações
 
-- O auto-registro exige que a porta HTTPS de inscrição (padrão `8443/tcp`)
-  esteja acessível a partir da máquina Windows (firewall e, se houver NAT,
-  encaminhamento de porta). Se não for possível, use o modo manual.
-- O token do convite é compartilhado entre as máquinas que você registrar;
-  quem tiver o convite consegue criar usuários SSH restritos até você rodar
-  `sudo remote-proxy invite --rotate`.
+- No modo P2P Iroh, tanto o servidor quanto o Windows precisam conseguir
+  sair para a internet em UDP/QUIC. Redes que bloqueiam todo UDP de saída
+  podem impedir a conexão P2P; nesse caso use o modo direto HTTPS (com
+  `8443/tcp` acessível) ou o modo manual.
+- O Iroh depende da disponibilidade dos relays públicos de travessia de NAT
+  (sem cadastro/conta). Se eles estiverem fora do ar ou inacessíveis na sua
+  rede, a conexão P2P pode falhar temporariamente e o cliente tenta
+  reconectar a cada ~10 s.
+- O convite é compartilhado entre as máquinas que você registrar; quem tiver
+  o convite consegue criar usuários SSH restritos até você rodar
+  `sudo remote-proxy invite --rotate`. Trate o convite como segredo.
 - Se duas máquinas diferentes usarem o mesmo nome de computador, a segunda
   recebe sufixo (`_2`, `_3`, ...) automaticamente.
 - `fail2ban` no servidor é recomendado para mitigar brute-force no SSH.

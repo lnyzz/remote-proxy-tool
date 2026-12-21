@@ -7,9 +7,14 @@
 
         $env:REMOTE_PROXY_INVITE='<codigo-do-convite>'; iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
 
-    O script gera a chave, registra esta maquina sozinho no servidor (HTTPS
-    com token e certificado fixado), grava a config e inicia o tunel. Nada
-    precisa ser executado no servidor por maquina.
+    O script gera a chave, registra esta maquina sozinho no servidor e
+    inicia o tunel. Nada precisa ser executado no servidor por maquina.
+
+    O convite atual usa rede P2P via Iroh: o servidor nao precisa de IP
+    publico nem de port forwarding, e o Windows so precisa de saida para a
+    internet (UDP/QUIC). O cliente baixa o iroh-ssh com checksum verificado,
+    usa a chave de inscricao restrita do convite para alcancar o HTTPS local
+    do servidor e depois conecta o SSH reverso pelo mesmo Endpoint Iroh.
 
     Modo manual (sem convite):
 
@@ -37,6 +42,7 @@ param(
     [string]$InstallDir,
     [string]$RepoBase = '',
     [string]$Invite = $env:REMOTE_PROXY_INVITE,
+    [string]$IrohExe = $env:REMOTE_PROXY_IROH_EXE,
     [switch]$NoStartup,
     [switch]$NoStart,
     [switch]$NonInteractive,
@@ -51,6 +57,10 @@ if (-not $RepoBase) {
     else { $RepoBase = 'https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main' }
 }
 $RepoBase = $RepoBase.TrimEnd([char[]]@('/'))
+
+$script:IrohVersion = '0.2.12'
+$script:IrohUrl = 'https://github.com/rustonbsd/iroh-ssh/releases/download/' + $script:IrohVersion + '/iroh-ssh.exe'
+$script:IrohSha256 = 'd50813aea4425c2113edcb889ffcc1a97f5a0d85517a35ef56114de45d8bda64'
 
 function Get-HomeDir {
     if ($env:USERPROFILE) { return $env:USERPROFILE }
@@ -151,11 +161,161 @@ function Find-OpenSshExe {
     return $null
 }
 
-function Quote-Arg {
+function ConvertTo-WinArg {
     param([string]$Arg)
     if ($Arg -eq '') { return '""' }
     if ($Arg -notmatch '[\s"]') { return $Arg }
-    return '"' + ($Arg -replace '"', '\"') + '"'
+    $escaped = $Arg -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Start-ProcessWithArgs {
+    param([string]$Exe, [string[]]$Arguments)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
+    } else {
+        $psi.Arguments = (($Arguments | ForEach-Object { ConvertTo-WinArg $_ }) -join ' ')
+    }
+    return [System.Diagnostics.Process]::Start($psi)
+}
+
+function Stop-ProcessTree {
+    param([System.Diagnostics.Process]$Process)
+    if ($null -eq $Process) { return }
+    try {
+        if (-not $Process.HasExited) {
+            if ($script:IsWin -and (Get-Command taskkill.exe -ErrorAction SilentlyContinue)) {
+                & taskkill.exe /PID $Process.Id /T /F *> $null
+            } else {
+                Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+}
+
+function Get-FreeTcpPort {
+    $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    try {
+        $listener.Start()
+        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    } finally {
+        try { $listener.Stop() } catch {}
+    }
+}
+
+function Wait-LocalTcpPort {
+    param(
+        [int]$Port,
+        [System.Diagnostics.Process]$Process,
+        [int]$TimeoutSeconds = 30
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ($Process -and $Process.HasExited) { return $false }
+        $client = $null
+        try {
+            $client = New-Object System.Net.Sockets.TcpClient
+            $ar = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
+            if ($ar.AsyncWaitHandle.WaitOne(300, $false) -and $client.Connected) {
+                $client.EndConnect($ar)
+                return $true
+            }
+        } catch {
+        } finally {
+            if ($client) { try { $client.Close() } catch {} }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
+function Get-FileSha256OrEmpty {
+    param([string]$Path)
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        }
+    } catch {}
+    return ''
+}
+
+function Resolve-IrohExe {
+    param(
+        [string]$Destination,
+        [string]$SourceExe = ''
+    )
+    if ($SourceExe) {
+        if (-not (Test-Path -LiteralPath $SourceExe)) {
+            throw "iroh-ssh nao encontrado em $SourceExe (REMOTE_PROXY_IROH_EXE)."
+        }
+        $srcFull = [System.IO.Path]::GetFullPath($SourceExe)
+        $dstFull = [System.IO.Path]::GetFullPath($Destination)
+        if ($srcFull -ne $dstFull) {
+            $srcHash = Get-FileSha256OrEmpty -Path $SourceExe
+            $dstHash = Get-FileSha256OrEmpty -Path $Destination
+            if (-not $srcHash -or $srcHash -ne $dstHash) {
+                try {
+                    Copy-Item -LiteralPath $SourceExe -Destination $Destination -Force -ErrorAction Stop
+                } catch {
+                    throw "Nao foi possivel instalar/atualizar o iroh-ssh em $Destination (feche o tunel e tente novamente): $_"
+                }
+            }
+        }
+        return $Destination
+    }
+    if (-not $script:IsWin) {
+        $cmd = Get-Command iroh-ssh -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
+        if (-not $cmd) {
+            throw 'iroh-ssh nao encontrado. Defina REMOTE_PROXY_IROH_EXE para testar em ambiente nao-Windows.'
+        }
+        $srcFull = [System.IO.Path]::GetFullPath($cmd.Path)
+        $dstFull = [System.IO.Path]::GetFullPath($Destination)
+        if ($srcFull -ne $dstFull) {
+            $srcHash = Get-FileSha256OrEmpty -Path $cmd.Path
+            $dstHash = Get-FileSha256OrEmpty -Path $Destination
+            if (-not $srcHash -or $srcHash -ne $dstHash) {
+                try {
+                    Copy-Item -LiteralPath $cmd.Path -Destination $Destination -Force -ErrorAction Stop
+                } catch {
+                    throw "Nao foi possivel instalar/atualizar o iroh-ssh em $Destination (feche o tunel e tente novamente): $_"
+                }
+            }
+        }
+        return $Destination
+    }
+
+    if (Test-Path -LiteralPath $Destination) {
+        try {
+            $existing = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            if ($existing -eq $script:IrohSha256) { return $Destination }
+        } catch {}
+    }
+
+    $tmp = "$Destination.download"
+    Write-Host "==> Baixando iroh-ssh $($script:IrohVersion) de $($script:IrohUrl) ..." -ForegroundColor Cyan
+    Get-RemoteFile -Url $script:IrohUrl -Destination $tmp
+    try {
+        $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw "Falha ao calcular SHA-256 do iroh-ssh: $_"
+    }
+    if ($hash -ne $script:IrohSha256) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw "Checksum do iroh-ssh nao confere (esperado $($script:IrohSha256), obtido $hash). Download abortado."
+    }
+    try {
+        Move-Item -LiteralPath $tmp -Destination $Destination -Force -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw "Nao foi possivel instalar o iroh-ssh em $Destination (feche o tunel e tente novamente): $_"
+    }
+    return $Destination
 }
 
 function Install-StartupShortcut {
@@ -192,7 +352,8 @@ function Test-ServerAuth {
         [string]$HostName,
         [int]$Port,
         [string]$User,
-        [string]$KeyFile
+        [string]$KeyFile,
+        [string]$ProxyCommand = ''
     )
     $errFile = [System.IO.Path]::GetTempFileName()
     $outFile = [System.IO.Path]::GetTempFileName()
@@ -200,7 +361,12 @@ function Test-ServerAuth {
         $probeArgs = @(
             '-o', 'BatchMode=yes',
             '-o', 'ConnectTimeout=8',
-            '-o', 'StrictHostKeyChecking=accept-new',
+            '-o', 'StrictHostKeyChecking=accept-new'
+        )
+        if ($ProxyCommand) {
+            $probeArgs += @('-o', "ProxyCommand=$ProxyCommand")
+        }
+        $probeArgs += @(
             '-p', "$Port",
             '-i', $KeyFile,
             "$User@$HostName",
@@ -221,7 +387,7 @@ function Test-ServerAuth {
             $code = $p.ExitCode
             if ($stdoutTask) { $null = $stdoutTask.Wait(1000) }
         } else {
-            $quoted = (($probeArgs | ForEach-Object { Quote-Arg $_ }) -join ' ')
+            $quoted = (($probeArgs | ForEach-Object { ConvertTo-WinArg $_ }) -join ' ')
             $p = Start-Process -FilePath $SshExe -ArgumentList $quoted -NoNewWindow -PassThru -Wait -RedirectStandardError $errFile -RedirectStandardOutput $outFile
             $code = $p.ExitCode
             $stderrText = ''
@@ -229,9 +395,10 @@ function Test-ServerAuth {
                 $stderrText = [string](Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
             }
         }
-        if ($code -eq 255 -and ($stderrText -match 'Permission denied|Host key verification failed|Connection refused|Connection timed out|Operation timed out|Could not resolve|No route to host|Network is unreachable')) {
-            return $false
-        }
+        # Exit code 255 means falha de conexao/autenticacao do proprio ssh.
+        # Codigos diferentes de 0 e 255 (ex.: 1 do ForceCommand nologin)
+        # indicam que a autenticacao funcionou e o comando remoto foi negado.
+        if ($code -eq 255) { return $false }
         return $true
     } catch {
         return $false
@@ -403,11 +570,14 @@ if (-not $sshExe -or -not $keygenExe) {
 # Convite de auto-registro (opcional)
 # ---------------------------------------------------------------------------
 $inviteData = $null
+$inviteMode = ''
 $inviteEnrollUrl = ''
 $inviteToken = ''
 $inviteFingerprint = ''
 $inviteSshHost = ''
 $inviteSshPort = 22
+$inviteIrohId = ''
+$inviteEnrollKey = ''
 
 if ($Invite) {
     try {
@@ -416,25 +586,14 @@ if ($Invite) {
     } catch {
         throw "Convite invalido: nao foi possivel decodificar o codigo. Copie novamente a linha gerada por 'sudo remote-proxy invite'."
     }
-    if ($null -eq $inviteData -or -not $inviteData.u -or -not $inviteData.t -or -not $inviteData.f) {
+    if ($null -eq $inviteData -or -not $inviteData.t -or -not $inviteData.f) {
         throw 'Convite invalido: campos obrigatorios ausentes.'
     }
-    $inviteEnrollUrl = ([string]$inviteData.u).Trim()
     $inviteToken = ([string]$inviteData.t).Trim()
     $inviteFingerprint = ([string]$inviteData.f).Trim().ToLowerInvariant()
-    if ($inviteEnrollUrl -notmatch '^https://[^/\s]+/enroll$') {
-        throw "Convite invalido: URL de inscricao inesperada ($inviteEnrollUrl)."
-    }
+    if (-not $inviteToken) { throw 'Convite invalido: token ausente.' }
     if ($inviteFingerprint -notmatch '^[0-9a-f]{64}$') {
         throw 'Convite invalido: fingerprint do certificado invalido.'
-    }
-    if ($inviteData.h) {
-        $inviteSshHost = ([string]$inviteData.h).Trim()
-    } else {
-        try { $inviteSshHost = ([Uri]$inviteEnrollUrl).Host } catch { $inviteSshHost = '' }
-    }
-    if ($inviteSshHost -notmatch '^[A-Za-z0-9._:\-\[\]]+$') {
-        throw 'Convite invalido: host SSH invalido.'
     }
     if ($inviteData.p) {
         $parsedPort = 0
@@ -443,9 +602,40 @@ if ($Invite) {
         }
         $inviteSshPort = $parsedPort
     }
-    $ServerHost = $inviteSshHost
-    $SshPort = $inviteSshPort
-    Write-Host "==> Convite detectado: auto-registro em $inviteEnrollUrl" -ForegroundColor Cyan
+
+    if ($inviteData.i -and $inviteData.e) {
+        $inviteIrohId = ([string]$inviteData.i).Trim().ToLowerInvariant()
+        if ($inviteIrohId -notmatch '^[0-9a-f]{64}$') {
+            throw 'Convite invalido: Endpoint ID do Iroh invalido.'
+        }
+        $inviteEnrollKey = [string]$inviteData.e
+        if ($inviteEnrollKey -notmatch 'BEGIN OPENSSH PRIVATE KEY' -or $inviteEnrollKey -notmatch 'END OPENSSH PRIVATE KEY') {
+            throw 'Convite invalido: chave SSH de inscricao ausente ou invalida.'
+        }
+        $inviteMode = 'iroh'
+        $ServerHost = $inviteIrohId
+        $SshPort = $inviteSshPort
+        Write-Host "==> Convite detectado: auto-registro P2P via Iroh (endpoint $($inviteIrohId.Substring(0,12))...)" -ForegroundColor Cyan
+    } elseif ($inviteData.u) {
+        $inviteEnrollUrl = ([string]$inviteData.u).Trim()
+        if ($inviteEnrollUrl -notmatch '^https://[^/\s]+/enroll$') {
+            throw "Convite invalido: URL de inscricao inesperada ($inviteEnrollUrl)."
+        }
+        if ($inviteData.h) {
+            $inviteSshHost = ([string]$inviteData.h).Trim()
+        } else {
+            try { $inviteSshHost = ([Uri]$inviteEnrollUrl).Host } catch { $inviteSshHost = '' }
+        }
+        if ($inviteSshHost -notmatch '^[A-Za-z0-9._:\-\[\]]+$') {
+            throw 'Convite invalido: host SSH invalido.'
+        }
+        $inviteMode = 'direct'
+        $ServerHost = $inviteSshHost
+        $SshPort = $inviteSshPort
+        Write-Host "==> Convite detectado: auto-registro em $inviteEnrollUrl" -ForegroundColor Cyan
+    } else {
+        throw 'Convite invalido: formato nao reconhecido. Gere um novo convite com sudo remote-proxy invite.'
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -501,6 +691,20 @@ if ($localTunnel) {
     Write-Host "==> Baixando tunnel.ps1 de $RepoBase/windows/tunnel.ps1 ..." -ForegroundColor Cyan
     Get-RemoteFile -Url "$RepoBase/windows/tunnel.ps1" -Destination $tunnelDest
     Write-Host "==> tunnel.ps1 instalado em $tunnelDest" -ForegroundColor Cyan
+}
+
+# ---------------------------------------------------------------------------
+# iroh-ssh (transporte P2P) quando o convite usa Iroh
+# ---------------------------------------------------------------------------
+$irohDest = ''
+if ($inviteMode -eq 'iroh') {
+    $irohFileName = if ($script:IsWin) { 'iroh-ssh.exe' } else { 'iroh-ssh' }
+    $irohDest = Join-Path $InstallDir $irohFileName
+    $irohDest = Resolve-IrohExe -Destination $irohDest -SourceExe $IrohExe
+    if (-not $script:IsWin) {
+        try { & chmod 755 $irohDest } catch {}
+    }
+    Write-Host "==> iroh-ssh instalado em $irohDest" -ForegroundColor Cyan
 }
 
 # ---------------------------------------------------------------------------
@@ -560,14 +764,68 @@ if ($inviteData) {
         pubkey = $pubKey
         client_id = $clientId
     } | ConvertTo-Json -Compress -Depth 4
-    try {
-        $respText = Invoke-EnrollRequest -Url $inviteEnrollUrl -Token $inviteToken -Fingerprint $inviteFingerprint -Body $enrollPayload
-        $resp = $respText | ConvertFrom-Json
-    } catch {
-        $errMsg = $_.Exception.Message
-        if ($errMsg -match '"error"\s*:\s*"([^"]*)"') { $errMsg = $Matches[1] }
-        throw "Falha no auto-registro em $inviteEnrollUrl : $errMsg. Verifique se o servico de inscricao esta ativo, se o convite nao foi rotacionado e se a porta esta acessivel a partir desta maquina. Para configurar manualmente, rode o setup sem o convite."
+
+    $resp = $null
+    if ($inviteMode -eq 'iroh') {
+        $localEnrollPort = Get-FreeTcpPort
+        $enrollTempKey = Join-Path $InstallDir ('enroll_key_' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        $enrollSshLog = Join-Path $InstallDir 'enroll_ssh.log'
+        $enrollProc = $null
+        try {
+            Write-Utf8NoBom -Path $enrollTempKey -Content (($inviteEnrollKey.Trim()) + "`n")
+            if ($script:IsWin) {
+                try {
+                    & icacls $enrollTempKey /inheritance:r | Out-Null
+                    & icacls $enrollTempKey /grant:r "$($env:USERNAME):(R)" | Out-Null
+                } catch {}
+            } else {
+                try { & chmod 600 $enrollTempKey } catch {}
+            }
+            $irohProxy = '"' + $irohDest + '" proxy ' + $inviteIrohId
+            $enrollSshArgs = @(
+                '-N',
+                '-L', "127.0.0.1:${localEnrollPort}:127.0.0.1:8443",
+                '-o', "ProxyCommand=$irohProxy",
+                '-o', 'StrictHostKeyChecking=accept-new',
+                '-o', 'BatchMode=yes',
+                '-o', 'ExitOnForwardFailure=yes',
+                '-o', 'ConnectTimeout=20',
+                '-o', 'IdentitiesOnly=yes',
+                '-i', $enrollTempKey,
+                '-E', $enrollSshLog,
+                '-p', "$SshPort",
+                "rpenroll@$inviteIrohId"
+            )
+            $enrollProc = Start-ProcessWithArgs -Exe $sshExe -Arguments $enrollSshArgs
+            if (-not (Wait-LocalTcpPort -Port $localEnrollPort -Process $enrollProc -TimeoutSeconds 40)) {
+                $logTail = ''
+                if (Test-Path -LiteralPath $enrollSshLog) {
+                    try { $logTail = ((Get-Content -LiteralPath $enrollSshLog -Tail 6 -ErrorAction SilentlyContinue) -join ' | ') } catch {}
+                }
+                throw "o tunel P2P de inscricao nao abriu a porta local 127.0.0.1:$localEnrollPort. $logTail"
+            }
+            $respText = Invoke-EnrollRequest -Url "https://127.0.0.1:$localEnrollPort/enroll" -Token $inviteToken -Fingerprint $inviteFingerprint -Body $enrollPayload
+            $resp = $respText | ConvertFrom-Json
+        } catch {
+            $errMsg = $_.Exception.Message
+            if ($errMsg -match '"error"\s*:\s*"([^"]*)"') { $errMsg = $Matches[1] }
+            throw "Falha no auto-registro P2P via Iroh: $errMsg. Verifique se os servicos remote-proxy-iroh e remote-proxy-enroll estao ativos no servidor, se o convite nao foi rotacionado e se ha saida de internet (UDP/QUIC). Para configurar manualmente, rode o setup sem o convite."
+        } finally {
+            Stop-ProcessTree -Process $enrollProc
+            Remove-Item -LiteralPath $enrollTempKey -Force -ErrorAction SilentlyContinue
+        }
+        $ServerHost = $inviteIrohId
+    } else {
+        try {
+            $respText = Invoke-EnrollRequest -Url $inviteEnrollUrl -Token $inviteToken -Fingerprint $inviteFingerprint -Body $enrollPayload
+            $resp = $respText | ConvertFrom-Json
+        } catch {
+            $errMsg = $_.Exception.Message
+            if ($errMsg -match '"error"\s*:\s*"([^"]*)"') { $errMsg = $Matches[1] }
+            throw "Falha no auto-registro em $inviteEnrollUrl : $errMsg. Verifique se o servico de inscricao esta ativo, se o convite nao foi rotacionado e se a porta esta acessivel a partir desta maquina. Para configurar manualmente, rode o setup sem o convite."
+        }
     }
+
     if ($null -eq $resp -or -not $resp.ok) {
         $errMsg = 'resposta invalida do servidor'
         if ($resp -and $resp.error) { $errMsg = [string]$resp.error }
@@ -579,7 +837,12 @@ if ($inviteData) {
     $ServerUser = ([string]$resp.username).Trim()
     $RemotePort = [int]$resp.remote_port
     if ($resp.hostname) { $registeredHostname = ([string]$resp.hostname).Trim() }
-    if ($resp.ssh_port -and $SshPort -le 0) { $SshPort = [int]$resp.ssh_port }
+    if ($resp.ssh_port) {
+        $respSshPort = 0
+        if ([int]::TryParse([string]$resp.ssh_port, [ref]$respSshPort) -and $respSshPort -ge 1 -and $respSshPort -le 65535) {
+            if ($SshPort -le 0 -or $inviteMode -eq 'iroh') { $SshPort = $respSshPort }
+        }
+    }
     $enrolled = $true
     Write-Host "==> Maquina registrada: usuario $ServerUser, porta remota $RemotePort" -ForegroundColor Green
 }
@@ -608,6 +871,10 @@ $config = [ordered]@{
     RetryDelaySeconds = 10
     MaxRetries = 0
 }
+if ($inviteMode -eq 'iroh' -and $inviteIrohId) {
+    $config['IrohEndpointId'] = $inviteIrohId
+    $config['IrohExePath'] = $irohDest
+}
 $json = $config | ConvertTo-Json -Depth 4
 Write-Utf8NoBom -Path $configDest -Content ($json + "`n")
 Write-Host "==> Configuracao salva em $configDest" -ForegroundColor Cyan
@@ -629,7 +896,11 @@ if ($script:IsWin) {
 # Teste rapido de autenticacao (informativo)
 # ---------------------------------------------------------------------------
 Write-Host '==> Verificando acesso ao servidor...' -ForegroundColor Cyan
-$authorized = Test-ServerAuth -SshExe $sshExe -HostName $ServerHost -Port $SshPort -User $ServerUser -KeyFile $KeyPath
+$authProxy = ''
+if ($inviteMode -eq 'iroh' -and $irohDest) {
+    $authProxy = '"' + $irohDest + '" proxy ' + $inviteIrohId
+}
+$authorized = Test-ServerAuth -SshExe $sshExe -HostName $ServerHost -Port $SshPort -User $ServerUser -KeyFile $KeyPath -ProxyCommand $authProxy
 
 # ---------------------------------------------------------------------------
 # Inicia o tunel em segundo plano
@@ -651,7 +922,7 @@ if (-not $NoStart) {
             $startArgs += @('-WindowStyle', 'Hidden')
         }
         $startArgs += @('-File', $tunnelDest, '-Quiet')
-        $argString = (($startArgs | ForEach-Object { Quote-Arg $_ }) -join ' ')
+        $argString = (($startArgs | ForEach-Object { ConvertTo-WinArg $_ }) -join ' ')
         if ($script:IsWin) {
             Start-Process -FilePath $psExe -ArgumentList $argString -WindowStyle Hidden | Out-Null
         } else {
@@ -673,7 +944,12 @@ if ($enrolled) {
     Write-Host '============================================================' -ForegroundColor Green
     Write-Host ' Cliente remote-proxy-tool configurado e registrado' -ForegroundColor Green
     Write-Host '------------------------------------------------------------'
-    Write-Host " Servidor           : $ServerHost (SSH porta $SshPort)"
+    if ($inviteMode -eq 'iroh') {
+        Write-Host ' Conexao            : P2P via Iroh (sem IP publico/port forwarding)' -ForegroundColor Cyan
+        Write-Host " Endpoint Iroh      : $inviteIrohId"
+    } else {
+        Write-Host " Servidor           : $ServerHost (SSH porta $SshPort)"
+    }
     Write-Host " Hostname logico    : $hostLabel" -ForegroundColor Cyan
     Write-Host " Usuario SSH        : $ServerUser" -ForegroundColor Cyan
     Write-Host " Porta remota       : $RemotePort (proxy SOCKS5 em 127.0.0.1:$RemotePort no servidor)" -ForegroundColor Cyan

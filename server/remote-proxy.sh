@@ -31,6 +31,19 @@ ENROLL_LIB_DIR="/usr/local/lib/remote-proxy"
 ENROLL_SERVER_PY="$ENROLL_LIB_DIR/enroll_server.py"
 ENROLL_SERVICE_NAME="remote-proxy-enroll.service"
 DEFAULT_ENROLL_PORT=8443
+ENROLL_SSH_USER="rpenroll"
+ENROLL_SSH_KEY="$ENROLL_DIR/enroll_ssh_key"
+ENROLL_SSH_PUB="$ENROLL_DIR/enroll_ssh_key.pub"
+IROH_BIN="/usr/local/bin/iroh-ssh"
+IROH_VERSION="0.2.12"
+IROH_SERVICE_NAME="remote-proxy-iroh.service"
+IROH_USER="rptiroh"
+IROH_KEY_DIR="/etc/tunnel-tool/iroh"
+IROH_HOME_DIR="/var/lib/remote-proxy-iroh"
+IROH_RELEASE_BASE="https://github.com/rustonbsd/iroh-ssh/releases/download/$IROH_VERSION"
+IROH_SHA256_X86_64="6e39a6b22f14d683598600350ca642d3b67fd0b0a2f2a7b29928ad6cdf032826"
+IROH_SHA256_AARCH64="4eb2855c0e4cdb07662f9a215dc623b8fc0b7837f6014b16ae6d2445187ae4e6"
+IROH_ENDPOINT_ID=""
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf 'AVISO: %s\n' "$*" >&2; }
@@ -137,6 +150,190 @@ ensure_openssl_cli() {
     command -v openssl >/dev/null 2>&1 || die "nao foi possivel instalar openssl."
 }
 
+download_url() {
+    local url="$1" out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 15 --max-time 180 -o "$out" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 30 -O "$out" "$url"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=120) as r, open(sys.argv[2], "wb") as f:
+    f.write(r.read())' "$url" "$out"
+    else
+        return 127
+    fi
+}
+
+file_sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{ print $1 }'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$file" | awk '{ print $NF }'
+    else
+        return 1
+    fi
+}
+
+iroh_asset_for_arch() {
+    local arch
+    arch="$(uname -m 2>/dev/null || echo unknown)"
+    case "$arch" in
+        x86_64|amd64) echo "iroh-ssh.linux $IROH_SHA256_X86_64" ;;
+        aarch64|arm64) echo "iroh-ssh.linux-aarch64 $IROH_SHA256_AARCH64" ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_iroh_binary() {
+    local asset="$1" want_sha="$2" url current tmp got
+    url="$IROH_RELEASE_BASE/$asset"
+    if [[ -x "$IROH_BIN" ]]; then
+        current="$(file_sha256 "$IROH_BIN" 2>/dev/null || true)"
+        if [[ "$current" == "$want_sha" ]]; then
+            return 0
+        fi
+    fi
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+        warn "sem curl/wget/python3 para baixar iroh-ssh ($url)."
+        return 1
+    fi
+    say "Baixando iroh-ssh $IROH_VERSION ($asset)..."
+    tmp="$(mktemp)"
+    if ! download_url "$url" "$tmp"; then
+        rm -f "$tmp"
+        warn "falha ao baixar iroh-ssh de $url."
+        return 1
+    fi
+    got="$(file_sha256 "$tmp" 2>/dev/null || true)"
+    if [[ "$got" != "$want_sha" ]]; then
+        rm -f "$tmp"
+        warn "checksum do iroh-ssh nao confere (esperado $want_sha, obtido ${got:-vazio}); abortando instalacao do iroh-ssh."
+        return 1
+    fi
+    mkdir -p "$(dirname "$IROH_BIN")"
+    cp -f "$tmp" "$IROH_BIN"
+    chmod 755 "$IROH_BIN"
+    rm -f "$tmp"
+    return 0
+}
+
+ensure_iroh_user() {
+    local nologin
+    nologin="$(find_nologin)"
+    if ! id "$IROH_USER" >/dev/null 2>&1; then
+        useradd --system --no-create-home --home-dir "$IROH_HOME_DIR" --shell "$nologin" "$IROH_USER" \
+            || { warn "nao foi possivel criar o usuario $IROH_USER."; return 1; }
+    fi
+    mkdir -p "$IROH_HOME_DIR"
+    chown "$IROH_USER:$IROH_USER" "$IROH_HOME_DIR" 2>/dev/null || true
+    chmod 700 "$IROH_HOME_DIR" 2>/dev/null || true
+    return 0
+}
+
+init_iroh_identity() {
+    local ssh_port="$1" keydir="$IROH_KEY_DIR" pid i
+    mkdir -p "$keydir"
+    chmod 700 "$keydir"
+    if [[ ! -s "$keydir/irohssh_ed25519" || ! -s "$keydir/irohssh_ed25519.pub" ]]; then
+        "$IROH_BIN" server --persist --key-dir "$keydir" --ssh-port "$ssh_port" >/dev/null 2>&1 &
+        pid=$!
+        for i in $(seq 1 60); do
+            if [[ -s "$keydir/irohssh_ed25519" && -s "$keydir/irohssh_ed25519.pub" ]]; then
+                break
+            fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    if [[ ! -s "$keydir/irohssh_ed25519" || ! -s "$keydir/irohssh_ed25519.pub" ]]; then
+        warn "nao foi possivel gerar a identidade persistente do iroh-ssh em $keydir."
+        return 1
+    fi
+    chmod 600 "$keydir/irohssh_ed25519" "$keydir/irohssh_ed25519.pub" 2>/dev/null || true
+    chmod 700 "$keydir" 2>/dev/null || true
+    chown -R "$IROH_USER:$IROH_USER" "$keydir" 2>/dev/null || true
+    return 0
+}
+
+get_iroh_endpoint_id() {
+    local keydir="${1:-$IROH_KEY_DIR}" id
+    id="$("$IROH_BIN" info --key-dir "$keydir" 2>/dev/null | grep -oE '[0-9a-f]{64}' | head -n 1 || true)"
+    if [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s' "$id"
+        return 0
+    fi
+    return 1
+}
+
+install_iroh_service() {
+    local ssh_port="$1" unit="/etc/systemd/system/$IROH_SERVICE_NAME"
+    cat > "$unit" <<EOF
+[Unit]
+Description=remote-proxy-tool Iroh P2P SSH endpoint
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=$IROH_USER
+Group=$IROH_USER
+Environment=HOME=$IROH_HOME_DIR
+ExecStart=$IROH_BIN server --persist --key-dir $IROH_KEY_DIR --ssh-port $ssh_port
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "$unit"
+    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable "$IROH_SERVICE_NAME" >/dev/null 2>&1 || warn "nao foi possivel habilitar $IROH_SERVICE_NAME."
+        if systemctl restart "$IROH_SERVICE_NAME" >/dev/null 2>&1 && systemctl is-active --quiet "$IROH_SERVICE_NAME"; then
+            say "Servico P2P Iroh ativo (systemd: $IROH_SERVICE_NAME)."
+        else
+            warn "o servico $IROH_SERVICE_NAME nao subiu; veja: journalctl -u $IROH_SERVICE_NAME"
+            return 1
+        fi
+    else
+        warn "systemd nao esta rodando; servico Iroh ($IROH_SERVICE_NAME) nao foi iniciado."
+    fi
+    return 0
+}
+
+install_iroh() {
+    local ssh_port="$1" asset_info asset want id
+    IROH_ENDPOINT_ID=""
+    asset_info="$(iroh_asset_for_arch)" || {
+        warn "arquitetura $(uname -m) sem binario iroh-ssh suportado; usando modo HTTPS direto."
+        return 1
+    }
+    asset="${asset_info%% *}"
+    want="${asset_info##* }"
+    if ! ensure_iroh_binary "$asset" "$want"; then
+        return 1
+    fi
+    if ! ensure_iroh_user; then
+        return 1
+    fi
+    if ! init_iroh_identity "$ssh_port"; then
+        return 1
+    fi
+    if ! id="$(get_iroh_endpoint_id)"; then
+        warn "nao foi possivel ler o Endpoint ID do iroh-ssh."
+        return 1
+    fi
+    if ! install_iroh_service "$ssh_port"; then
+        return 1
+    fi
+    IROH_ENDPOINT_ID="$id"
+    return 0
+}
+
 ensure_group() {
     if ! getent group "$TUNNEL_GROUP" >/dev/null 2>&1; then
         groupadd "$TUNNEL_GROUP"
@@ -174,7 +371,7 @@ detect_service_unit() {
 }
 
 build_managed_block() {
-    local nologin_path
+    local nologin_path enroll_port="${1:-$DEFAULT_ENROLL_PORT}"
     nologin_path="$(find_nologin)"
     cat <<EOF
 $MANAGED_BEGIN
@@ -189,6 +386,13 @@ Match Group $TUNNEL_GROUP
     AllowAgentForwarding no
     AllowTcpForwarding remote
     PermitOpen none
+Match User $ENROLL_SSH_USER
+    ForceCommand $nologin_path
+    PermitTTY no
+    X11Forwarding no
+    AllowAgentForwarding no
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:$enroll_port
 $MANAGED_END
 EOF
 }
@@ -203,6 +407,7 @@ strip_managed_block() {
 }
 
 install_sshd_config() {
+    local enroll_port="${1:-$DEFAULT_ENROLL_PORT}"
     local sshd_bin ssh_keygen config tmp backup
     sshd_bin="$(find_sshd)"
     ssh_keygen="$(command -v ssh-keygen)"
@@ -224,7 +429,7 @@ install_sshd_config() {
     if [[ -s "$tmp" ]] && [[ "$(tail -c 1 "$tmp" | wc -l)" -eq 0 ]]; then
         printf '\n' >> "$tmp"
     fi
-    build_managed_block >> "$tmp"
+    build_managed_block "$enroll_port" >> "$tmp"
 
     if ! "$sshd_bin" -t -f "$tmp" 2>/tmp/remote-proxy-sshd-test.err; then
         local err
@@ -414,6 +619,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ENROLL_PORT = int(os.environ.get("ENROLL_PORT", "8443"))
+ENROLL_BIND = os.environ.get("ENROLL_BIND", "127.0.0.1")
 ENROLL_TOKEN = os.environ.get("ENROLL_TOKEN", "")
 ENROLL_CERT = os.environ.get("ENROLL_CERT", "/etc/tunnel-tool/enroll/cert.pem")
 ENROLL_KEY = os.environ.get("ENROLL_KEY", "/etc/tunnel-tool/enroll/key.pem")
@@ -711,8 +917,8 @@ def main():
     except Exception:
         pass
     ctx.load_cert_chain(ENROLL_CERT, ENROLL_KEY)
-    server = TLSServer(("0.0.0.0", ENROLL_PORT), EnrollHandler, ctx)
-    sys.stderr.write("remote-proxy enrollment ouvindo em 0.0.0.0:%d\n" % ENROLL_PORT)
+    server = TLSServer((ENROLL_BIND, ENROLL_PORT), EnrollHandler, ctx)
+    sys.stderr.write("remote-proxy enrollment ouvindo em %s:%d\n" % (ENROLL_BIND, ENROLL_PORT))
     sys.stderr.flush()
     try:
         server.serve_forever(poll_interval=0.5)
@@ -735,9 +941,85 @@ restart_enroll_service() {
     return 1
 }
 
+resolve_enroll_port() {
+    local port="${REMOTE_PROXY_ENROLL_PORT:-$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)}"
+    if [[ -z "$port" ]]; then
+        port="$DEFAULT_ENROLL_PORT"
+    fi
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1024 || port > 65535 )); then
+        die "porta de inscricao invalida: $port (use um numero entre 1024 e 65535)."
+    fi
+    echo "$port"
+}
+
+install_enroll_ssh_user() {
+    local port="$1" nologin home_dir ssh_dir auth pub_content key_line
+    nologin="$(find_nologin)"
+    if ! getent group "$ENROLL_SSH_USER" >/dev/null 2>&1; then
+        groupadd --system "$ENROLL_SSH_USER" 2>/dev/null || groupadd "$ENROLL_SSH_USER" || {
+            warn "nao foi possivel criar o grupo $ENROLL_SSH_USER."
+            return 1
+        }
+    fi
+    if ! id "$ENROLL_SSH_USER" >/dev/null 2>&1; then
+        useradd --system --gid "$ENROLL_SSH_USER" --shell "$nologin" --create-home \
+            --home-dir "/home/$ENROLL_SSH_USER" "$ENROLL_SSH_USER" || {
+            warn "nao foi possivel criar o usuario $ENROLL_SSH_USER."
+            return 1
+        }
+    else
+        usermod -s "$nologin" "$ENROLL_SSH_USER" >/dev/null 2>&1 || true
+    fi
+
+    mkdir -p "$ENROLL_DIR"
+    chmod 700 "$ENROLL_DIR"
+    if [[ ! -s "$ENROLL_SSH_KEY" || ! -s "$ENROLL_SSH_PUB" ]]; then
+        rm -f "$ENROLL_SSH_KEY" "$ENROLL_SSH_PUB"
+        ssh-keygen -q -t ed25519 -N '' -f "$ENROLL_SSH_KEY" -C "remote-proxy-enroll" >/dev/null 2>&1 || {
+            warn "falha ao gerar a chave SSH de inscricao."
+            return 1
+        }
+    fi
+    chmod 600 "$ENROLL_SSH_KEY"
+    chmod 644 "$ENROLL_SSH_PUB"
+
+    pub_content="$(head -n 1 "$ENROLL_SSH_PUB" | tr -d '\r')"
+    [[ -n "$pub_content" ]] || { warn "chave publica de inscricao vazia."; return 1; }
+
+    home_dir="/home/$ENROLL_SSH_USER"
+    ssh_dir="$home_dir/.ssh"
+    auth="$ssh_dir/authorized_keys"
+    mkdir -p "$home_dir" "$ssh_dir"
+    chmod 700 "$home_dir" "$ssh_dir"
+    chown "$ENROLL_SSH_USER:$ENROLL_SSH_USER" "$home_dir" "$ssh_dir" 2>/dev/null || true
+
+    # Esta chave so pode abrir um encaminhamento local para o HTTPS de
+    # inscricao em 127.0.0.1:<porta>. Nao da shell e nao acessa mais nada.
+    key_line="restrict,port-forwarding,permitopen=\"127.0.0.1:${port}\" ${pub_content}"
+    printf '%s\n' "$key_line" > "$auth"
+    chmod 600 "$auth"
+    chown "$ENROLL_SSH_USER:$ENROLL_SSH_USER" "$auth" 2>/dev/null || true
+    return 0
+}
+
+rotate_enroll_ssh_key() {
+    local port="$1"
+    if id "$ENROLL_SSH_USER" >/dev/null 2>&1; then
+        if command -v pkill >/dev/null 2>&1; then
+            pkill -u "$ENROLL_SSH_USER" >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f "$ENROLL_SSH_KEY" "$ENROLL_SSH_PUB"
+    install_enroll_ssh_user "$port"
+}
+
 install_enrollment() {
-    local ssh_port="$1"
-    local python_bin openssl_bin cert key fp token host port orig_host
+    local ssh_port="$1" port="$2" bind="$3" iroh_id="${4:-}"
+    local python_bin openssl_bin cert key fp token host orig_host
+
+    if ! [[ "$bind" =~ ^[A-Za-z0-9.:_-]+$ ]]; then
+        die "endereco de bind da inscricao invalido: $bind"
+    fi
     python_bin="$(command -v python3)"
     openssl_bin="$(command -v openssl)"
 
@@ -772,18 +1054,13 @@ install_enrollment() {
     orig_host="$host"
     host="$(normalize_enroll_host "$host")" || die "host de inscricao invalido: $orig_host (use hostname/IPv4 ou [IPv6], sem esquema/porta; ou defina REMOTE_PROXY_ENROLL_HOST)."
 
-    port="${REMOTE_PROXY_ENROLL_PORT:-$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)}"
-    if [[ -z "$port" ]]; then
-        port="$DEFAULT_ENROLL_PORT"
-    fi
-    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1024 || port > 65535 )); then
-        die "porta de inscricao invalida: $port (use um numero entre 1024 e 65535)."
-    fi
+    install_enroll_ssh_user "$port" || warn "nao foi possivel preparar o usuario de encaminhamento da inscricao ($ENROLL_SSH_USER); o modo direto HTTPS continua disponivel."
 
     local tmp
     tmp="$(mktemp)"
     cat > "$tmp" <<EOF
 ENROLL_PORT=$port
+ENROLL_BIND=$bind
 ENROLL_TOKEN=$token
 ENROLL_CERT=$cert
 ENROLL_KEY=$key
@@ -792,6 +1069,7 @@ ENROLL_HOST=$host
 ENROLL_SSH_PORT=$ssh_port
 ENROLL_REGISTRY_DIR=$REGISTRY_DIR
 ENROLL_CLI=/usr/local/bin/remote-proxy
+ENROLL_IROH_ID=$iroh_id
 EOF
     cat "$tmp" > "$ENROLL_ENV"
     rm -f "$tmp"
@@ -819,7 +1097,11 @@ EOF
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl enable "$ENROLL_SERVICE_NAME" >/dev/null 2>&1 || warn "nao foi possivel habilitar $ENROLL_SERVICE_NAME."
         if systemctl restart "$ENROLL_SERVICE_NAME" >/dev/null 2>&1 && systemctl is-active --quiet "$ENROLL_SERVICE_NAME"; then
-            say "Servico de inscricao ativo em https://$host:$port (systemd: $ENROLL_SERVICE_NAME)."
+            if [[ "$bind" == "127.0.0.1" ]]; then
+                say "Servico de inscricao ativo em https://127.0.0.1:$port (systemd: $ENROLL_SERVICE_NAME)."
+            else
+                say "Servico de inscricao ativo em https://$host:$port (systemd: $ENROLL_SERVICE_NAME)."
+            fi
         else
             warn "o servico $ENROLL_SERVICE_NAME nao subiu; veja: journalctl -u $ENROLL_SERVICE_NAME"
         fi
@@ -829,39 +1111,82 @@ EOF
 }
 
 build_invite_string() {
-    local host="$1" port="$2" token="$3" fp="$4" ssh_port="$5"
+    local host="$1" port="$2" token="$3" fp="$4" ssh_port="$5" iroh_id="${6:-}"
     ENROLL_INV_HOST="$host" ENROLL_INV_PORT="$port" ENROLL_INV_TOKEN="$token" \
-    ENROLL_INV_FP="$fp" ENROLL_INV_SSH="$ssh_port" python3 - <<'PY'
+    ENROLL_INV_FP="$fp" ENROLL_INV_SSH="$ssh_port" ENROLL_INV_IROH="$iroh_id" \
+    ENROLL_INV_KEY_FILE="$ENROLL_SSH_KEY" python3 - <<'PY'
 import base64, json, os
 host = os.environ["ENROLL_INV_HOST"]
 port = os.environ["ENROLL_INV_PORT"]
-payload = {
-    "v": 1,
-    "u": "https://%s:%s/enroll" % (host, port),
-    "t": os.environ["ENROLL_INV_TOKEN"],
-    "f": os.environ["ENROLL_INV_FP"],
-    "h": host,
-    "p": int(os.environ["ENROLL_INV_SSH"]),
-}
+token = os.environ["ENROLL_INV_TOKEN"]
+fp = os.environ["ENROLL_INV_FP"]
+ssh_port = int(os.environ["ENROLL_INV_SSH"])
+iroh = os.environ.get("ENROLL_INV_IROH", "")
+if iroh:
+    with open(os.environ["ENROLL_INV_KEY_FILE"], "r", encoding="utf-8") as fh:
+        enroll_key = fh.read()
+    payload = {
+        "v": 2,
+        "i": iroh,
+        "e": enroll_key,
+        "t": token,
+        "f": fp,
+        "p": ssh_port,
+    }
+else:
+    payload = {
+        "v": 1,
+        "u": "https://%s:%s/enroll" % (host, port),
+        "t": token,
+        "f": fp,
+        "h": host,
+        "p": ssh_port,
+    }
 raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 print(base64.urlsafe_b64encode(raw).decode("ascii").rstrip("="))
 PY
 }
 
 print_invite_block() {
-    local host_override="${1:-}" port token fp ssh_port host invite
+    local host_override="${1:-}" port token fp ssh_port host iroh_id invite
     [[ -s "$ENROLL_ENV" ]] || return 0
     port="$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)"
     token="$(get_env_value "$ENROLL_ENV" ENROLL_TOKEN || true)"
     fp="$(get_env_value "$ENROLL_ENV" ENROLL_FINGERPRINT || true)"
     ssh_port="$(get_env_value "$ENROLL_ENV" ENROLL_SSH_PORT || true)"
     host="${host_override:-$(get_env_value "$ENROLL_ENV" ENROLL_HOST || true)}"
-    [[ -n "$port" && -n "$token" && -n "$fp" && -n "$host" ]] || return 0
-    invite="$(build_invite_string "$host" "$port" "$token" "$fp" "${ssh_port:-22}")"
+    iroh_id="$(get_env_value "$ENROLL_ENV" ENROLL_IROH_ID || true)"
+    [[ -n "$port" && -n "$token" && -n "$fp" ]] || return 0
+
+    if [[ -n "$iroh_id" && -s "$ENROLL_SSH_KEY" ]]; then
+        invite="$(build_invite_string "" "$port" "$token" "$fp" "${ssh_port:-22}" "$iroh_id")"
+
+        cat <<EOF
+
+Inscricao automatica de maquinas Windows (P2P via Iroh):
+  Endpoint Iroh : $iroh_id
+  No Windows, execute esta linha no PowerShell (uma vez por maquina):
+
+  \$env:REMOTE_PROXY_INVITE='$invite'; iex (irm $REPO_RAW_BASE/windows/setup.ps1)
+
+  Funciona sem IP publico e sem abrir/encaminhar portas: o cliente baixa o
+  iroh-ssh (checksum verificado), gera a chave, se registra sozinho via tunel
+  P2P e ja conecta. Nada precisa ser rodado aqui por maquina.
+  Requer apenas saida para a internet (UDP/QUIC) no servidor e no Windows.
+
+  Gerenciar / rotacionar o convite:
+      sudo remote-proxy list
+      sudo remote-proxy invite --rotate
+EOF
+        return 0
+    fi
+
+    [[ -n "$host" ]] || return 0
+    invite="$(build_invite_string "$host" "$port" "$token" "$fp" "${ssh_port:-22}" "")"
 
     cat <<EOF
 
-Inscricao automatica de maquinas Windows:
+Inscricao automatica de maquinas Windows (modo direto HTTPS):
   Servico HTTPS : https://$host:$port/enroll (certificado fixado por fingerprint)
   No Windows, execute esta linha no PowerShell (uma vez por maquina):
 
@@ -903,9 +1228,15 @@ cmd_invite() {
 
     [[ -s "$ENROLL_ENV" ]] || die "servico de inscricao nao configurado; rode: sudo remote-proxy setup"
     if (( rotate )); then
-        local new_token
+        local new_token iroh_id enroll_port
         new_token="$(generate_enroll_token)"
         set_env_value "$ENROLL_ENV" ENROLL_TOKEN "$new_token"
+        iroh_id="$(get_env_value "$ENROLL_ENV" ENROLL_IROH_ID || true)"
+        if [[ -n "$iroh_id" ]]; then
+            enroll_port="$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)"
+            rotate_enroll_ssh_key "${enroll_port:-$DEFAULT_ENROLL_PORT}" \
+                || warn "nao foi possivel rotacionar a chave SSH de inscricao."
+        fi
         say "Token de inscricao rotacionado (convites antigos nao funcionam mais)."
         restart_enroll_service || true
     fi
@@ -929,21 +1260,42 @@ cmd_setup() {
     ensure_openssl_cli
     ensure_group
     install_self
-    install_sshd_config
+
+    local port enroll_port bind iroh_status cli_status ips fw_note
+    enroll_port="$(resolve_enroll_port)"
+    install_sshd_config "$enroll_port"
     reload_sshd_service
 
-    local port enroll_port ips cli_status="nao instalada (use o caminho deste script)"
     port="$(detect_ssh_port)"
-    install_enrollment "$port"
-    enroll_port="$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)"
-    if [[ -n "$enroll_port" ]]; then
-        open_firewall "$port" "$enroll_port"
+    IROH_ENDPOINT_ID=""
+    if install_iroh "$port"; then
+        iroh_status="ativo (Endpoint ID $IROH_ENDPOINT_ID)"
     else
-        open_firewall "$port"
+        iroh_status="indisponivel; usando HTTPS direto"
     fi
+
+    if [[ -n "${REMOTE_PROXY_ENROLL_BIND:-}" ]]; then
+        bind="$REMOTE_PROXY_ENROLL_BIND"
+    elif [[ -n "$IROH_ENDPOINT_ID" ]]; then
+        bind="127.0.0.1"
+    else
+        bind="0.0.0.0"
+    fi
+    install_enrollment "$port" "$enroll_port" "$bind" "${IROH_ENDPOINT_ID:-}"
+
+    fw_note="SSH ${port}/tcp"
+    if [[ "$bind" == "127.0.0.1" ]]; then
+        open_firewall "$port"
+    else
+        open_firewall "$port" "$enroll_port"
+        fw_note="$fw_note + inscricao ${enroll_port}/tcp"
+    fi
+
     ips="$(detect_local_ip)"
     if [[ -x /usr/local/bin/remote-proxy ]]; then
         cli_status="/usr/local/bin/remote-proxy"
+    else
+        cli_status="nao instalada (use o caminho deste script)"
     fi
 
     cat <<EOF
@@ -954,9 +1306,10 @@ cmd_setup() {
  Porta SSH          : $port
  Config sshd        : $SSHD_CONFIG_PATH
  CLI instalada      : $cli_status
- Firewall           : portas liberadas automaticamente quando detectado
+ Firewall           : $fw_note (liberadas quando detectado)
  IP local detectado : ${ips:-nao detectado}
- Inscricao HTTPS    : porta ${enroll_port:-$DEFAULT_ENROLL_PORT}
+ Iroh P2P           : $iroh_status
+ Inscricao HTTPS    : ${bind}:${enroll_port}
 ============================================================
 
  Proximos passos:
@@ -1276,9 +1629,9 @@ usage() {
 Uso: remote-proxy <comando> [args]
 
 Comandos:
-  setup                                      Configura o servidor (sshd, firewall, CLI, inscricao HTTPS)
-  invite [--rotate] [host]                   Mostra a linha de auto-registro para o Windows
-  add <hostname> [porta|auto] [pubkey|-]     Provisiona uma maquina Windows manualmente
+  setup                                      Configura o servidor (sshd, firewall, CLI, Iroh P2P, inscricao HTTPS)
+  invite [--rotate] [host]                   Mostra a linha de auto-registro para o Windows (rotaciona tambem token/chave)
+  add <hostname> [porta|auto] [pubkey|-]     Provisiona uma maquina Windows manualmente (fallback sem inscricao)
   list                                       Lista maquinas e status online/offline
   remove <hostname|usuario>                  Remove uma maquina provisionada
 
