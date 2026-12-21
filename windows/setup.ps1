@@ -3,24 +3,27 @@
     Setup turnkey do cliente Windows do remote-proxy-tool.
 
 .DESCRIPTION
-    Rode em um PowerShell (de preferencia como usuario normal, sem admin):
+    Modo automatico (com convite gerado no servidor por "sudo remote-proxy invite"):
+
+        $env:REMOTE_PROXY_INVITE='<codigo-do-convite>'; iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
+
+    O script gera a chave, registra esta maquina sozinho no servidor (HTTPS
+    com token e certificado fixado), grava a config e inicia o tunel. Nada
+    precisa ser executado no servidor por maquina.
+
+    Modo manual (sem convite):
 
         iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
 
-    O script:
-      1. Verifica/instala o OpenSSH Client
-      2. Pergunta servidor, porta SSH, usuario e porta remota (ou usa parametros/env)
-      3. Instala o tunnel.ps1 em %USERPROFILE%\.tunnel-tool
-      4. Gera uma chave ed25519 exclusiva em %USERPROFILE%\.ssh\tunnel_key (se nao existir)
-      5. Cria o atalho de autostart na pasta Startup do Windows
-      6. Inicia o tunel em segundo plano com reconexao automatica
-      7. Mostra (e copia para a area de transferencia) o comando exato para
-         autorizar a chave no servidor Linux
+    Pergunta servidor, usuario, porta SSH e porta remota, inicia o tunel em
+    modo de reconexao e mostra (e copia) o comando "remote-proxy add" para
+    autorizar a chave no servidor.
 
-    No servidor, rode uma unica vez o comando mostrado:
-        sudo remote-proxy add <hostname> <porta> '<chave-publica>'
-
-    Assim que a chave for cadastrada, o tunel conecta sozinho.
+    Em ambos os modos:
+      - instala o tunnel.ps1 em %USERPROFILE%\.tunnel-tool
+      - gera uma chave ed25519 exclusiva em %USERPROFILE%\.ssh\tunnel_key
+      - cria o atalho de autostart na pasta Startup do Windows
+      - inicia o tunel em segundo plano com reconexao automatica
 #>
 
 [CmdletBinding()]
@@ -33,6 +36,7 @@ param(
     [string]$KeyPath,
     [string]$InstallDir,
     [string]$RepoBase = '',
+    [string]$Invite = $env:REMOTE_PROXY_INVITE,
     [switch]$NoStartup,
     [switch]$NoStart,
     [switch]$NonInteractive,
@@ -62,6 +66,26 @@ function Get-SanitizedHostName {
     if ($clean.Length -gt 28) { $clean = $clean.Substring(0, 28) }
     if (-not $clean) { $clean = 'pc' }
     return $clean
+}
+
+function Get-ClientId {
+    $raw = ''
+    if ($script:IsWin) {
+        try {
+            $raw = [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction Stop).MachineGuid
+        } catch {}
+    }
+    if (-not $raw) {
+        $raw = [string]$env:COMPUTERNAME + '|' + [string]$env:USERNAME + '|' + (Get-HomeDir)
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($raw))
+        $hex = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+        return $hex.Substring(0, 32)
+    } finally {
+        $sha.Dispose()
+    }
 }
 
 function Read-Value {
@@ -217,6 +241,111 @@ function Test-ServerAuth {
     }
 }
 
+function ConvertFrom-Base64Url {
+    param([string]$Value)
+    $s = ([string]$Value).Trim().Replace('-', '+').Replace('_', '/')
+    $pad = (4 - ($s.Length % 4)) % 4
+    if ($pad -eq 1) { throw 'codificacao base64url invalida' }
+    if ($pad -gt 0) { $s += ('=' * $pad) }
+    return [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($s))
+}
+
+$script:PinnedHttpSource = @'
+#pragma warning disable SYSLIB0014
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+
+namespace RemoteProxyTool
+{
+    public static class PinnedHttp
+    {
+        public static string PostJson(string url, string token, string body, string expectedSha256)
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | SecurityProtocolType.Tls12;
+            }
+            catch { }
+            RemoteCertificateValidationCallback oldCallback = ServicePointManager.ServerCertificateValidationCallback;
+            try
+            {
+                ServicePointManager.ServerCertificateValidationCallback = delegate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors sslPolicyErrors)
+                {
+                    if (certificate == null) return false;
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] hash = sha.ComputeHash(certificate.GetRawCertData());
+                        StringBuilder sb = new StringBuilder(hash.Length * 2);
+                        for (int i = 0; i < hash.Length; i++)
+                        {
+                            sb.Append(hash[i].ToString("x2"));
+                        }
+                        return string.Equals(sb.ToString(), expectedSha256, StringComparison.OrdinalIgnoreCase);
+                    }
+                };
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.Proxy = null;
+                req.Timeout = 15000;
+                req.ReadWriteTimeout = 15000;
+                req.ContentType = "application/json";
+                req.Headers.Add("X-Enroll-Token", token);
+                byte[] data = Encoding.UTF8.GetBytes(body);
+                req.ContentLength = data.Length;
+                using (Stream rs = req.GetRequestStream())
+                {
+                    rs.Write(data, 0, data.Length);
+                }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    return reader.ReadToEnd();
+                }
+            }
+            catch (WebException we)
+            {
+                string detail = we.Message;
+                if (we.Response != null)
+                {
+                    try
+                    {
+                        using (StreamReader er = new StreamReader(we.Response.GetResponseStream(), Encoding.UTF8))
+                        {
+                            string bodyErr = er.ReadToEnd();
+                            if (!string.IsNullOrEmpty(bodyErr)) { detail = bodyErr; }
+                        }
+                    }
+                    catch { }
+                }
+                throw new InvalidOperationException(detail, we);
+            }
+            finally
+            {
+                ServicePointManager.ServerCertificateValidationCallback = oldCallback;
+            }
+        }
+    }
+}
+'@
+
+function Invoke-EnrollRequest {
+    param(
+        [string]$Url,
+        [string]$Token,
+        [string]$Fingerprint,
+        [string]$Body
+    )
+    if (-not ('RemoteProxyTool.PinnedHttp' -as [type])) {
+        Add-Type -TypeDefinition $script:PinnedHttpSource -Language CSharp -ErrorAction Stop
+    }
+    return [RemoteProxyTool.PinnedHttp]::PostJson($Url, $Token, $Body, $Fingerprint)
+}
+
 # ---------------------------------------------------------------------------
 # Resolve caminhos e modo -Uninstall
 # ---------------------------------------------------------------------------
@@ -271,23 +400,74 @@ if (-not $sshExe -or -not $keygenExe) {
 }
 
 # ---------------------------------------------------------------------------
-# Coleta de dados
+# Convite de auto-registro (opcional)
+# ---------------------------------------------------------------------------
+$inviteData = $null
+$inviteEnrollUrl = ''
+$inviteToken = ''
+$inviteFingerprint = ''
+$inviteSshHost = ''
+$inviteSshPort = 22
+
+if ($Invite) {
+    try {
+        $inviteJson = ConvertFrom-Base64Url -Value $Invite
+        $inviteData = $inviteJson | ConvertFrom-Json
+    } catch {
+        throw "Convite invalido: nao foi possivel decodificar o codigo. Copie novamente a linha gerada por 'sudo remote-proxy invite'."
+    }
+    if ($null -eq $inviteData -or -not $inviteData.u -or -not $inviteData.t -or -not $inviteData.f) {
+        throw 'Convite invalido: campos obrigatorios ausentes.'
+    }
+    $inviteEnrollUrl = ([string]$inviteData.u).Trim()
+    $inviteToken = ([string]$inviteData.t).Trim()
+    $inviteFingerprint = ([string]$inviteData.f).Trim().ToLowerInvariant()
+    if ($inviteEnrollUrl -notmatch '^https://[^/\s]+/enroll$') {
+        throw "Convite invalido: URL de inscricao inesperada ($inviteEnrollUrl)."
+    }
+    if ($inviteFingerprint -notmatch '^[0-9a-f]{64}$') {
+        throw 'Convite invalido: fingerprint do certificado invalido.'
+    }
+    if ($inviteData.h) {
+        $inviteSshHost = ([string]$inviteData.h).Trim()
+    } else {
+        try { $inviteSshHost = ([Uri]$inviteEnrollUrl).Host } catch { $inviteSshHost = '' }
+    }
+    if ($inviteSshHost -notmatch '^[A-Za-z0-9._:\-\[\]]+$') {
+        throw 'Convite invalido: host SSH invalido.'
+    }
+    if ($inviteData.p) {
+        $parsedPort = 0
+        if (-not [int]::TryParse([string]$inviteData.p, [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+            throw 'Convite invalido: porta SSH invalida.'
+        }
+        $inviteSshPort = $parsedPort
+    }
+    $ServerHost = $inviteSshHost
+    $SshPort = $inviteSshPort
+    Write-Host "==> Convite detectado: auto-registro em $inviteEnrollUrl" -ForegroundColor Cyan
+}
+
+# ---------------------------------------------------------------------------
+# Coleta de dados (modo manual; no modo convite vem do servidor)
 # ---------------------------------------------------------------------------
 $suggestedHost = Get-SanitizedHostName
-if (-not $ServerHost) {
-    $ServerHost = Read-Value -Prompt 'Host ou IP do servidor Linux' -Required
-}
-if (-not $ServerUser) {
-    $ServerUser = Read-Value -Prompt 'Usuario SSH desta maquina no servidor' -Default ('tun_' + $suggestedHost)
-}
-if ($SshPort -le 0) {
-    $sshPortText = Read-Value -Prompt 'Porta SSH do servidor' -Default '22'
-    $SshPort = 0
-    if (-not [int]::TryParse($sshPortText, [ref]$SshPort)) { throw "Porta SSH invalida: $sshPortText" }
-}
-if ($RemotePort -le 0) {
-    $remotePortText = Read-Value -Prompt 'Porta remota exclusiva desta maquina no servidor (ex: 10001)' -Required
-    if (-not [int]::TryParse($remotePortText, [ref]$RemotePort)) { throw "Porta remota invalida: $remotePortText" }
+if (-not $inviteData) {
+    if (-not $ServerHost) {
+        $ServerHost = Read-Value -Prompt 'Host ou IP do servidor Linux' -Required
+    }
+    if (-not $ServerUser) {
+        $ServerUser = Read-Value -Prompt 'Usuario SSH desta maquina no servidor' -Default ('tun_' + $suggestedHost)
+    }
+    if ($SshPort -le 0) {
+        $sshPortText = Read-Value -Prompt 'Porta SSH do servidor' -Default '22'
+        $SshPort = 0
+        if (-not [int]::TryParse($sshPortText, [ref]$SshPort)) { throw "Porta SSH invalida: $sshPortText" }
+    }
+    if ($RemotePort -le 0) {
+        $remotePortText = Read-Value -Prompt 'Porta remota exclusiva desta maquina no servidor (ex: 10001)' -Required
+        if (-not [int]::TryParse($remotePortText, [ref]$RemotePort)) { throw "Porta remota invalida: $remotePortText" }
+    }
 }
 if ($LocalSocksPort -le 0) {
     if ($env:TUNNEL_LOCAL_SOCKS_PORT) {
@@ -296,14 +476,6 @@ if ($LocalSocksPort -le 0) {
         $LocalSocksPort = 1080
     }
 }
-
-$ServerHost = $ServerHost.Trim()
-$ServerUser = $ServerUser.Trim()
-if ($ServerHost -notmatch '^[A-Za-z0-9._:\-\[\]]+$') { throw "Host do servidor invalido: $ServerHost" }
-if ($ServerUser -notmatch '^tun_[a-z0-9_]+$') { throw "Usuario SSH invalido: use o formato tun_<hostname> (ex: tun_notebookcasa), gerado pelo servidor." }
-if ($SshPort -lt 1 -or $SshPort -gt 65535) { throw "Porta SSH fora da faixa valida: $SshPort" }
-if ($RemotePort -lt 1024 -or $RemotePort -gt 65535) { throw "Porta remota deve estar entre 1024 e 65535: $RemotePort" }
-if ($LocalSocksPort -lt 1024 -or $LocalSocksPort -gt 65535) { throw "Porta SOCKS local deve estar entre 1024 e 65535: $LocalSocksPort" }
 
 # ---------------------------------------------------------------------------
 # Instala tunnel.ps1
@@ -324,7 +496,7 @@ if ($localTunnel) {
     if ($srcFull -ne $dstFull) {
         Copy-Item -LiteralPath $localTunnel -Destination $tunnelDest -Force
     }
-    Write-Host "==> tunnel.ps1 instalado a partir do diretorio local." -ForegroundColor Cyan
+    Write-Host '==> tunnel.ps1 instalado a partir do diretorio local.' -ForegroundColor Cyan
 } else {
     Write-Host "==> Baixando tunnel.ps1 de $RepoBase/windows/tunnel.ps1 ..." -ForegroundColor Cyan
     Get-RemoteFile -Url "$RepoBase/windows/tunnel.ps1" -Destination $tunnelDest
@@ -374,6 +546,54 @@ if ($script:IsWin) {
 
 $pubKey = ([string](Get-Content -LiteralPath $pubPath -Raw)).Trim()
 if (-not $pubKey) { throw "Chave publica vazia em $pubPath." }
+
+# ---------------------------------------------------------------------------
+# Auto-registro no servidor (quando ha convite)
+# ---------------------------------------------------------------------------
+$enrolled = $false
+$registeredHostname = $null
+if ($inviteData) {
+    Write-Host '==> Registrando esta maquina automaticamente no servidor...' -ForegroundColor Cyan
+    $clientId = Get-ClientId
+    $enrollPayload = [ordered]@{
+        hostname = $suggestedHost
+        pubkey = $pubKey
+        client_id = $clientId
+    } | ConvertTo-Json -Compress -Depth 4
+    try {
+        $respText = Invoke-EnrollRequest -Url $inviteEnrollUrl -Token $inviteToken -Fingerprint $inviteFingerprint -Body $enrollPayload
+        $resp = $respText | ConvertFrom-Json
+    } catch {
+        $errMsg = $_.Exception.Message
+        if ($errMsg -match '"error"\s*:\s*"([^"]*)"') { $errMsg = $Matches[1] }
+        throw "Falha no auto-registro em $inviteEnrollUrl : $errMsg. Verifique se o servico de inscricao esta ativo, se o convite nao foi rotacionado e se a porta esta acessivel a partir desta maquina. Para configurar manualmente, rode o setup sem o convite."
+    }
+    if ($null -eq $resp -or -not $resp.ok) {
+        $errMsg = 'resposta invalida do servidor'
+        if ($resp -and $resp.error) { $errMsg = [string]$resp.error }
+        throw "Auto-registro recusado pelo servidor: $errMsg"
+    }
+    if (-not $resp.username -or -not $resp.remote_port) {
+        throw 'Auto-registro retornou dados incompletos do servidor.'
+    }
+    $ServerUser = ([string]$resp.username).Trim()
+    $RemotePort = [int]$resp.remote_port
+    if ($resp.hostname) { $registeredHostname = ([string]$resp.hostname).Trim() }
+    if ($resp.ssh_port -and $SshPort -le 0) { $SshPort = [int]$resp.ssh_port }
+    $enrolled = $true
+    Write-Host "==> Maquina registrada: usuario $ServerUser, porta remota $RemotePort" -ForegroundColor Green
+}
+
+# ---------------------------------------------------------------------------
+# Validacoes finais
+# ---------------------------------------------------------------------------
+$ServerHost = ([string]$ServerHost).Trim()
+$ServerUser = ([string]$ServerUser).Trim()
+if ($ServerHost -notmatch '^[A-Za-z0-9._:\-\[\]]+$') { throw "Host do servidor invalido: $ServerHost" }
+if ($ServerUser -notmatch '^tun_[a-z0-9_]+$') { throw "Usuario SSH invalido: use o formato tun_<hostname> (ex: tun_notebookcasa), gerado pelo servidor." }
+if ($SshPort -lt 1 -or $SshPort -gt 65535) { throw "Porta SSH fora da faixa valida: $SshPort" }
+if ($RemotePort -lt 1024 -or $RemotePort -gt 65535) { throw "Porta remota deve estar entre 1024 e 65535: $RemotePort" }
+if ($LocalSocksPort -lt 1024 -or $LocalSocksPort -gt 65535) { throw "Porta SOCKS local deve estar entre 1024 e 65535: $LocalSocksPort" }
 
 # ---------------------------------------------------------------------------
 # Configuracao + autostart
@@ -445,8 +665,40 @@ if (-not $NoStart) {
 }
 
 # ---------------------------------------------------------------------------
-# Resumo + comando do servidor
+# Resumo
 # ---------------------------------------------------------------------------
+if ($enrolled) {
+    $hostLabel = if ($registeredHostname) { $registeredHostname } else { $ServerUser.Substring(4) }
+    Write-Host ''
+    Write-Host '============================================================' -ForegroundColor Green
+    Write-Host ' Cliente remote-proxy-tool configurado e registrado' -ForegroundColor Green
+    Write-Host '------------------------------------------------------------'
+    Write-Host " Servidor           : $ServerHost (SSH porta $SshPort)"
+    Write-Host " Hostname logico    : $hostLabel" -ForegroundColor Cyan
+    Write-Host " Usuario SSH        : $ServerUser" -ForegroundColor Cyan
+    Write-Host " Porta remota       : $RemotePort (proxy SOCKS5 em 127.0.0.1:$RemotePort no servidor)" -ForegroundColor Cyan
+    Write-Host " SOCKS local        : 127.0.0.1:$LocalSocksPort (egresso pela internet desta maquina)"
+    Write-Host " Chave privada      : $KeyPath"
+    Write-Host " Pasta de instalacao: $InstallDir"
+    if ($startupLnkPath) { Write-Host " Autostart          : $startupLnkPath" }
+    Write-Host ' Registro automatico: OK (nada precisa ser rodado no servidor)' -ForegroundColor Green
+    if ($authorized) {
+        Write-Host ' Acesso ao servidor : autenticacao OK' -ForegroundColor Green
+    } elseif ($started) {
+        Write-Host ' Acesso ao servidor : aguardando conexao (o tunel reconecta sozinho)' -ForegroundColor Yellow
+    } else {
+        Write-Host ' Acesso ao servidor : ainda nao verificado' -ForegroundColor Yellow
+    }
+    Write-Host ''
+    Write-Host " Teste no servidor   : curl --socks5-hostname 127.0.0.1:$RemotePort https://ifconfig.me" -ForegroundColor Cyan
+    Write-Host ''
+    Write-Host " Logs   : $(Join-Path $InstallDir 'tunnel.log')"
+    Write-Host " Parar  : powershell -ExecutionPolicy Bypass -File `"$tunnelDest`" -Stop"
+    Write-Host " Status : powershell -ExecutionPolicy Bypass -File `"$tunnelDest`" -Status"
+    Write-Host '============================================================' -ForegroundColor Green
+    return
+}
+
 $hostNameForAdd = $ServerUser.Substring(4)
 $safePubKey = $pubKey.Replace("'", "'\''")
 $serverCmd = "sudo remote-proxy add $hostNameForAdd $RemotePort '$safePubKey'"
