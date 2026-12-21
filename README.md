@@ -80,18 +80,39 @@ remote-proxy-tool/
     └── gerando_chaves.md    <- como as chaves sao geradas e rotacionadas
 ```
 
-## Instalação — Servidor Linux (um único script)
+## Instalação — Servidor Linux
+
+A instalação altera serviços do sistema, SSH e firewall; por isso, precisa de privilégios administrativos. **Execute os comandos em uma sessão com privilégios de `root`.**
+
+Baixe o instalador:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/server/remote-proxy.sh -o /tmp/remote-proxy.sh
-sudo bash /tmp/remote-proxy.sh setup
 ```
 
-Ou, se já tiver o repositório clonado/baixado:
+Execute conforme seu contexto:
 
 ```bash
-sudo ./server/remote-proxy.sh setup
+# Se já estiver como root:
+bash /tmp/remote-proxy.sh setup
+
+# Se estiver em uma conta comum:
+bash /tmp/remote-proxy.sh setup
 ```
+
+Ou, com o repositório clonado:
+
+```bash
+# Como root:
+./server/remote-proxy.sh setup
+
+# Como usuário comum:
+./server/remote-proxy.sh setup
+```
+
+### Padrão visual do terminal
+
+A saída usa uma hierarquia consistente inspirada em ferramentas como Homebrew, Git e Docker: etapas em ciano, confirmações em verde, avisos em amarelo e erros em vermelho. As cores são desativadas automaticamente quando a saída é redirecionada ou quando `NO_COLOR` está definido.
 
 O `setup` faz tudo sozinho (e pode ser rodado de novo sem duplicar nada):
 
@@ -129,7 +150,7 @@ Arquivos criados no servidor:
 | `/etc/systemd/system/remote-proxy-iroh.service` | unit systemd do endpoint Iroh |
 | `/etc/tunnel-tool/hosts/*.conf` | registro das máquinas provisionadas |
 
-> Requer `sudo` (ou `pkexec bash /tmp/remote-proxy.sh setup`).
+> Requer privilégios de `root`. Abra uma sessão administrativa antes de executar.
 >
 > Se o servidor não conseguir baixar/executar o `iroh-ssh` (por exemplo,
 > arquitetura não suportada), o setup cai automaticamente no **modo direto
@@ -138,10 +159,11 @@ Arquivos criados no servidor:
 
 ## Instalação — Cliente Windows (automática, uma linha)
 
-No servidor, gere o convite:
+No servidor, gere o convite em uma sessão `root`:
 
 ```bash
-sudo remote-proxy invite
+remote-proxy invite
+# alternativa: remote-proxy invite
 ```
 
 Ele mostra uma linha como:
@@ -181,7 +203,8 @@ O convite contém o token e a chave SSH de inscrição (restrita a
 `127.0.0.1:8443`). Se ele vazar ou você quiser invalidar convites antigos:
 
 ```bash
-sudo remote-proxy invite --rotate
+remote-proxy invite --rotate
+# ou, como usuário comum: remote-proxy invite --rotate
 ```
 
 Isso gera um token novo, **rotaciona a chave SSH de inscrição** (encerrando
@@ -203,11 +226,11 @@ registro apagados).
 
 ```bash
 # Exemplo: tem 3 máquinas (maq1, maq2, maq3) e quer manter 2
-sudo remote-proxy invite --rotate --keep maq1,maq2
+remote-proxy invite --rotate --keep maq1,maq2
 # (maq3 é removida; também aceita usuário tun_maq3 ou sufixos)
 
 # Ou explicitamente remova só as indesejadas, mantendo o resto
-sudo remote-proxy invite --rotate --revoke maq3
+remote-proxy invite --rotate --revoke maq3
 ```
 
 - `--keep` / `--manter` recebe uma lista separada por vírgulas (ou repita a
@@ -230,10 +253,10 @@ limite vale para novos cadastros.
 
 ```bash
 # Alterar o limite (1 a 1000) sem rotacionar o convite nem desconectar nada
-sudo remote-proxy invite --max-hosts 20
+remote-proxy invite --max-hosts 20
 
 # Também pode ser definido no próximo setup
-REMOTE_PROXY_MAX_HOSTS=20 sudo remote-proxy setup
+REMOTE_PROXY_MAX_HOSTS=20 remote-proxy setup
 ```
 
 Ao atingir o limite, o `/enroll` responde HTTP 403
@@ -243,7 +266,7 @@ Para trocar o host mostrado no convite do modo direto (ex.: usar um
 domínio):
 
 ```bash
-sudo remote-proxy invite meu.dominio.com
+remote-proxy invite meu.dominio.com
 ```
 
 No modo P2P Iroh o convite usa o Endpoint ID, não o host/IP do servidor.
@@ -280,20 +303,20 @@ transferência** o comando exato para autorizar a máquina. Rode esse comando
 uma vez no servidor:
 
 ```bash
-sudo remote-proxy add <hostname> <porta> '<chave-publica>'
+remote-proxy add <hostname> <porta> '<chave-publica>'
 ```
 
 Exemplo:
 
 ```bash
-sudo remote-proxy add notebook-casa 10001 'ssh-ed25519 AAAA... tunnel-notebook-casa'
+remote-proxy add notebook-casa 10001 'ssh-ed25519 AAAA... tunnel-notebook-casa'
 ```
 
 Também dá para omitir a porta para o servidor escolher a próxima livre
 (`auto`):
 
 ```bash
-sudo remote-proxy add notebook-casa auto /tmp/notebook-casa_key.pub
+remote-proxy add notebook-casa auto /tmp/notebook-casa_key.pub
 ```
 
 Assim que a chave for cadastrada, o túnel conecta sozinho (o cliente já
@@ -316,7 +339,7 @@ remoto). Substitua `10001` pela porta da máquina desejada (`remote-proxy list`)
 ## Gerenciando máquinas
 
 ```bash
-sudo remote-proxy list
+remote-proxy list
 ```
 
 ```
@@ -327,10 +350,10 @@ notebook-casa        tun_notebookcasa     10002    127.0.0.1:10002 offline
 ```
 
 ```bash
-sudo remote-proxy remove <hostname|usuario>
-sudo remote-proxy invite [--rotate] [--keep h1,h2 | --revoke h3] [--max-hosts N] [host]
-sudo remote-proxy add <hostname> [porta|auto] [arquivo.pub|-]
-sudo remote-proxy setup        # reaplicar/atualizar config do servidor
+remote-proxy remove <hostname|usuario>
+remote-proxy invite [--rotate] [--keep h1,h2 | --revoke h3] [--max-hosts N] [host]
+remote-proxy add <hostname> [porta|auto] [arquivo.pub|-]
+remote-proxy setup        # reaplicar/atualizar config do servidor
 ```
 
 - `add` sem arquivo `.pub` lê a chave da entrada padrão (ou pede para colar).
@@ -462,11 +485,14 @@ Se publicar em outro usuário/repositório/branch, troque:
 - O convite é compartilhado entre as máquinas que você registrar; quem tiver
   o convite consegue criar usuários SSH restritos até atingir o limite de
   máquinas cadastradas (padrão 10) ou você rodar
-  `sudo remote-proxy invite --rotate`. Trate o convite como segredo e ajuste
-  o limite com `sudo remote-proxy invite --max-hosts N` se precisar.
+  `remote-proxy invite --rotate`. Trate o convite como segredo e ajuste
+  o limite com `remote-proxy invite --max-hosts N` se precisar.
 - Se duas máquinas diferentes usarem o mesmo nome de computador, a segunda
   recebe sufixo (`_2`, `_3`, ...) automaticamente.
 - `fail2ban` no servidor é recomendado para mitigar brute-force no SSH.
 - Para trocar a chave de uma máquina, apague
   `%USERPROFILE%\.ssh\tunnel_key*` no Windows e rode o setup novamente com
   um convite válido; o servidor mantém a mesma porta e revoga a chave antiga.
+
+
+A saída padrão é compacta. Para exibir detalhes adicionais durante o diagnóstico, defina `REMOTE_PROXY_VERBOSE=1` antes de executar o comando.

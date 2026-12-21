@@ -4,17 +4,17 @@
 #
 # Ferramenta tudo-em-um do lado servidor:
 #   - configura o sshd (snippet restrito, valida, recarrega/inicia, firewall)
-#   - provisiona/remove/lista maquinas Windows com usuario SSH exclusivo
+#   - provisiona/remove/lista máquinas Windows com usuário SSH exclusivo
 #
 # Uso:
-#   sudo ./remote-proxy.sh                # == setup
-#   sudo ./remote-proxy.sh setup
-#   sudo ./remote-proxy.sh add <hostname> [porta|auto|-] [arquivo.pub|-]
+#   ./remote-proxy.sh                     # comando do Windows, uso do proxy e maquinas
+#   ./remote-proxy.sh setup
+#   ./remote-proxy.sh add <hostname> [porta|auto|-] [arquivo.pub|-]
 #   ./remote-proxy.sh list
-#   sudo ./remote-proxy.sh remove <hostname|usuario>
+#   ./remote-proxy.sh remove <hostname|usuário>
 #
 # Observacao: o setup tambem instala este script em /usr/local/bin/remote-proxy
-# para que voce possa usar apenas "sudo remote-proxy add ..." depois.
+# para que você possa usar "remote-proxy add ...".
 #
 set -euo pipefail
 
@@ -23,7 +23,7 @@ REGISTRY_DIR="/etc/tunnel-tool/hosts"
 TUNNEL_GROUP="tunnelusers"
 DEFAULT_PORT_START=10001
 SSHD_CONFIG_PATH="${REMOTE_PROXY_SSHD_CONFIG:-/etc/ssh/sshd_config}"
-MANAGED_BEGIN="# BEGIN remote-proxy-tool (gerenciado automaticamente; nao edite)"
+MANAGED_BEGIN="# BEGIN remote-proxy-tool (gerenciado automaticamente; não edite)"
 MANAGED_END="# END remote-proxy-tool"
 ENROLL_DIR="/etc/tunnel-tool/enroll"
 ENROLL_ENV="$ENROLL_DIR/enroll.env"
@@ -47,13 +47,25 @@ IROH_SHA256_X86_64="6e39a6b22f14d683598600350ca642d3b67fd0b0a2f2a7b29928ad6cdf03
 IROH_SHA256_AARCH64="4eb2855c0e4cdb07662f9a215dc623b8fc0b7837f6014b16ae6d2445187ae4e6"
 IROH_ENDPOINT_ID=""
 
-say()  { printf '%s\n' "$*"; }
-warn() { printf 'AVISO: %s\n' "$*" >&2; }
-die()  { printf 'ERRO: %s\n' "$*" >&2; exit 1; }
+# Saida minimalista: sem cores nem simbolos; so o comando PowerShell ganha cor (em terminal).
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+    C_CMD=$'\033[33m'; C_RESET=$'\033[0m'
+else
+    C_CMD=""; C_RESET=""
+fi
+
+say()     { printf '%s\n' "$*"; }
+header()  { printf '\n%s\n' "$*"; }
+step()    { printf '%s\n' "$*"; }
+detail()  { [[ "${REMOTE_PROXY_VERBOSE:-0}" == "1" ]] && printf '  %s\n' "$*" || true; }
+success() { printf '%s\n' "$*"; }
+hint()    { printf 'dica: %s\n' "$*" >&2; }
+warn()    { printf 'aviso: %s\n' "$*" >&2; }
+die()     { printf 'erro: %s\n' "$1" >&2; if [[ -n "${2:-}" ]]; then hint "$2"; fi; exit 1; }
 
 require_root() {
     if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-        die "execute como root (use sudo ou pkexec)."
+        die "Execute este comando como root." "use sudo remote-proxy ..."
     fi
 }
 
@@ -82,7 +94,7 @@ ensure_openssh() {
         return 0
     fi
 
-    say "OpenSSH Server nao encontrado; tentando instalar..."
+    step "OpenSSH Server ausente. Instalando dependência..."
     if command -v apt-get >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server openssh-client iproute2
@@ -97,18 +109,18 @@ ensure_openssh() {
     elif command -v apk >/dev/null 2>&1; then
         apk add --no-cache openssh openssh-keygen iproute2
     else
-        die "OpenSSH Server nao instalado e nenhum gerenciador de pacotes conhecido encontrado."
+        die "OpenSSH Server não instalado e nenhum gerenciador de pacotes conhecido encontrado."
     fi
 
-    find_sshd >/dev/null 2>&1 || die "nao foi possivel encontrar o sshd apos a instalacao."
-    command -v ssh-keygen >/dev/null 2>&1 || die "nao foi possivel encontrar o ssh-keygen."
+    find_sshd >/dev/null 2>&1 || die "OpenSSH Server não foi localizado apos a instalação."
+    command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen não foi localizado apos a instalação."
 }
 
 ensure_python3() {
     if command -v python3 >/dev/null 2>&1; then
         return 0
     fi
-    say "Python 3 nao encontrado; tentando instalar (necessario para o servico de inscricao)..."
+    step "Python 3 ausente. Instalando dependência do serviço de inscrição..."
     if command -v apt-get >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3
@@ -123,16 +135,16 @@ ensure_python3() {
     elif command -v apk >/dev/null 2>&1; then
         apk add --no-cache python3
     else
-        die "Python 3 nao esta instalado e nenhum gerenciador de pacotes conhecido foi encontrado."
+        die "Python 3 não esta instalado e nenhum gerenciador de pacotes conhecido foi encontrado."
     fi
-    command -v python3 >/dev/null 2>&1 || die "nao foi possivel instalar Python 3."
+    command -v python3 >/dev/null 2>&1 || die "não foi possível instalar Python 3."
 }
 
 ensure_openssl_cli() {
     if command -v openssl >/dev/null 2>&1; then
         return 0
     fi
-    say "openssl nao encontrado; tentando instalar..."
+    step "OpenSSL ausente. Instalando dependência..."
     if command -v apt-get >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssl
@@ -147,9 +159,9 @@ ensure_openssl_cli() {
     elif command -v apk >/dev/null 2>&1; then
         apk add --no-cache openssl
     else
-        die "openssl nao esta instalado e nenhum gerenciador de pacotes conhecido foi encontrado."
+        die "openssl não esta instalado e nenhum gerenciador de pacotes conhecido foi encontrado."
     fi
-    command -v openssl >/dev/null 2>&1 || die "nao foi possivel instalar openssl."
+    command -v openssl >/dev/null 2>&1 || die "não foi possível instalar openssl."
 }
 
 download_url() {
@@ -201,7 +213,7 @@ ensure_iroh_binary() {
         warn "sem curl/wget/python3 para baixar iroh-ssh ($url)."
         return 1
     fi
-    say "Baixando iroh-ssh $IROH_VERSION ($asset)..."
+    step "Baixando iroh-ssh $IROH_VERSION ($asset)..."
     tmp="$(mktemp)"
     if ! download_url "$url" "$tmp"; then
         rm -f "$tmp"
@@ -211,7 +223,7 @@ ensure_iroh_binary() {
     got="$(file_sha256 "$tmp" 2>/dev/null || true)"
     if [[ "$got" != "$want_sha" ]]; then
         rm -f "$tmp"
-        warn "checksum do iroh-ssh nao confere (esperado $want_sha, obtido ${got:-vazio}); abortando instalacao do iroh-ssh."
+        warn "checksum do iroh-ssh não confere (esperado $want_sha, obtido ${got:-vazio}); abortando instalação do iroh-ssh."
         return 1
     fi
     mkdir -p "$(dirname "$IROH_BIN")"
@@ -226,7 +238,7 @@ ensure_iroh_user() {
     nologin="$(find_nologin)"
     if ! id "$IROH_USER" >/dev/null 2>&1; then
         useradd --system --no-create-home --home-dir "$IROH_HOME_DIR" --shell "$nologin" "$IROH_USER" \
-            || { warn "nao foi possivel criar o usuario $IROH_USER."; return 1; }
+            || { warn "não foi possível criar o usuário $IROH_USER."; return 1; }
     fi
     mkdir -p "$IROH_HOME_DIR"
     chown "$IROH_USER:$IROH_USER" "$IROH_HOME_DIR" 2>/dev/null || true
@@ -252,7 +264,7 @@ init_iroh_identity() {
         wait "$pid" 2>/dev/null || true
     fi
     if [[ ! -s "$keydir/irohssh_ed25519" || ! -s "$keydir/irohssh_ed25519.pub" ]]; then
-        warn "nao foi possivel gerar a identidade persistente do iroh-ssh em $keydir."
+        warn "não foi possível gerar a identidade persistente do iroh-ssh em $keydir."
         return 1
     fi
     chmod 600 "$keydir/irohssh_ed25519" "$keydir/irohssh_ed25519.pub" 2>/dev/null || true
@@ -294,15 +306,15 @@ EOF
     chmod 644 "$unit"
     if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl enable "$IROH_SERVICE_NAME" >/dev/null 2>&1 || warn "nao foi possivel habilitar $IROH_SERVICE_NAME."
+        systemctl enable "$IROH_SERVICE_NAME" >/dev/null 2>&1 || warn "não foi possível habilitar $IROH_SERVICE_NAME."
         if systemctl restart "$IROH_SERVICE_NAME" >/dev/null 2>&1 && systemctl is-active --quiet "$IROH_SERVICE_NAME"; then
-            say "Servico P2P Iroh ativo (systemd: $IROH_SERVICE_NAME)."
+            detail "Serviço P2P Iroh ativo (systemd: $IROH_SERVICE_NAME)."
         else
-            warn "o servico $IROH_SERVICE_NAME nao subiu; veja: journalctl -u $IROH_SERVICE_NAME"
+            { warn "o serviço $IROH_SERVICE_NAME não subiu."; hint "journalctl -u $IROH_SERVICE_NAME"; }
             return 1
         fi
     else
-        warn "systemd nao esta rodando; servico Iroh ($IROH_SERVICE_NAME) nao foi iniciado."
+        warn "systemd não esta rodando; serviço Iroh ($IROH_SERVICE_NAME) não foi iniciado."
     fi
     return 0
 }
@@ -326,7 +338,7 @@ install_iroh() {
         return 1
     fi
     if ! id="$(get_iroh_endpoint_id)"; then
-        warn "nao foi possivel ler o Endpoint ID do iroh-ssh."
+        warn "não foi possível ler o Endpoint ID do iroh-ssh."
         return 1
     fi
     if ! install_iroh_service "$ssh_port"; then
@@ -401,10 +413,18 @@ EOF
 
 strip_managed_block() {
     local src="$1" dst="$2"
-    awk -v b="$MANAGED_BEGIN" -v e="$MANAGED_END" '
-        index($0, b) == 1 { skip = 1; next }
-        skip && index($0, e) == 1 { skip = 0; next }
+    # Os marcadores antigos podem ter pequenas diferenças de texto (acentos,
+    # comentários). A identidade do bloco é o prefixo estável, não a frase.
+    awk '
+        /^# BEGIN remote-proxy-tool([[:space:]]|$)/ { skip = 1; found = 1; next }
+        skip && /^# END remote-proxy-tool([[:space:]]|$)/ { skip = 0; next }
         !skip { print }
+        END {
+            if (skip) {
+                print "remote-proxy: marcador BEGIN sem END no sshd_config" > "/dev/stderr"
+                exit 2
+            }
+        }
     ' "$src" > "$dst"
 }
 
@@ -414,9 +434,9 @@ install_sshd_config() {
     sshd_bin="$(find_sshd)"
     ssh_keygen="$(command -v ssh-keygen)"
 
-    [[ -f "$SSHD_CONFIG_PATH" ]] || die "arquivo de configuracao nao encontrado: $SSHD_CONFIG_PATH"
+    [[ -f "$SSHD_CONFIG_PATH" ]] || die "arquivo de configuração não encontrado: $SSHD_CONFIG_PATH"
 
-    # Gera chaves de host que estiverem faltando (nao sobrescreve existentes).
+    # Gera chaves de host que estiverem faltando (não sobrescreve existentes).
     "$ssh_keygen" -A >/dev/null 2>&1 || warn "ssh-keygen -A retornou erro; seguindo mesmo assim."
 
     tmp="$(mktemp)"
@@ -424,7 +444,7 @@ install_sshd_config() {
 
     if grep -qE '^[[:space:]]*Match[[:space:]]+Group[[:space:]]+tunnelusers' "$tmp"; then
         rm -f "$tmp"
-        die "ja existe um bloco 'Match Group tunnelusers' manual em $SSHD_CONFIG_PATH. Remova-o antes de rodar o setup."
+        die "já existe um bloco 'Match Group tunnelusers' manual em $SSHD_CONFIG_PATH. Remova-o antes de rodar o setup."
     fi
 
     # Garante que o arquivo termine com quebra de linha antes de anexar.
@@ -437,7 +457,7 @@ install_sshd_config() {
         local err
         err="$(cat /tmp/remote-proxy-sshd-test.err 2>/dev/null || true)"
         rm -f "$tmp" /tmp/remote-proxy-sshd-test.err
-        die "configuracao gerada e invalida (sshd -t falhou): ${err:-erro desconhecido}"
+        die "configuração gerada e invalida (sshd -t falhou): ${err:-erro desconhecido}"
     fi
     rm -f /tmp/remote-proxy-sshd-test.err
 
@@ -451,14 +471,14 @@ install_sshd_config() {
         cp -p "$backup" "$SSHD_CONFIG_PATH"
         die "sshd -t falhou apos aplicar; backup restaurado de $backup"
     fi
-    say "sshd_config atualizado (backup: $backup)"
+    detail "sshd_config atualizado (backup: $backup)"
 }
 
 reload_sshd_service() {
     local unit
     if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
-        unit="$(detect_service_unit)" || die "nao encontrei a unit systemd do sshd (ssh.service/sshd.service)."
-        systemctl enable "$unit" >/dev/null 2>&1 || warn "nao foi possivel habilitar $unit no boot."
+        unit="$(detect_service_unit)" || die "não encontrei a unit systemd do sshd (ssh.service/sshd.service)."
+        systemctl enable "$unit" >/dev/null 2>&1 || warn "não foi possível habilitar $unit no boot."
         if systemctl is-active --quiet "$unit"; then
             if ! systemctl reload "$unit" >/dev/null 2>&1; then
                 systemctl restart "$unit"
@@ -467,15 +487,15 @@ reload_sshd_service() {
             systemctl start "$unit"
         fi
         if systemctl is-active --quiet "$unit"; then
-            say "Servico $unit ativo e habilitado."
+            detail "Serviço $unit ativo e habilitado."
         else
-            die "o servico $unit nao subiu. Veja: systemctl status $unit"
+            die "o serviço $unit não subiu." "systemctl status $unit"
         fi
     else
-        warn "systemd nao esta rodando neste ambiente; pulei enable/start do sshd."
+        warn "systemd não esta rodando neste ambiente; pulei enable/start do sshd."
         if command -v service >/dev/null 2>&1; then
             service ssh reload >/dev/null 2>&1 || service sshd reload >/dev/null 2>&1 || \
-                warn "nao consegui recarregar via 'service'; reinicie o sshd manualmente."
+                warn "não consegui recarregar via 'service'; reinicie o sshd manualmente."
         fi
     fi
 }
@@ -500,14 +520,14 @@ open_firewall() {
         if command -v ufw >/dev/null 2>&1; then
             if ufw status 2>/dev/null | grep -qi 'Status: active'; then
                 ufw allow "${port}/tcp" >/dev/null 2>&1 || warn "ufw: falha ao liberar ${port}/tcp"
-                say "Firewall ufw: porta ${port}/tcp liberada."
+                detail "Firewall ufw: porta ${port}/tcp liberada."
             fi
         fi
         if command -v firewall-cmd >/dev/null 2>&1; then
             if firewall-cmd --state >/dev/null 2>&1; then
                 firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 || warn "firewalld: falha ao liberar ${port}/tcp"
                 firewall-cmd --reload >/dev/null 2>&1 || true
-                say "Firewall firewalld: porta ${port}/tcp liberada."
+                detail "Firewall firewalld: porta ${port}/tcp liberada."
             fi
         fi
     done
@@ -534,7 +554,7 @@ install_self() {
         src="$(readlink -f "$0" 2>/dev/null || echo "$0")"
     fi
     if [[ -n "$src" && "$src" != "$(readlink -f "$target" 2>/dev/null || echo "$target")" ]]; then
-        cp -f "$src" "$target" || { warn "nao foi possivel instalar $target"; return 0; }
+        cp -f "$src" "$target" || { warn "não foi possível instalar $target"; return 0; }
         chmod 755 "$target"
     elif [[ ! -f "$target" ]]; then
         if command -v curl >/dev/null 2>&1; then
@@ -543,21 +563,21 @@ install_self() {
                 chmod 755 "$target"
             else
                 rm -f "${target}.tmp"
-                warn "nao foi possivel baixar o script para $target"
+                warn "não foi possível baixar o script para $target"
                 return 0
             fi
         else
-            warn "curl nao encontrado; $target nao foi instalado"
+            warn "curl não encontrado; $target não foi instalado"
             return 0
         fi
     else
-        # ja esta instalado no destino
+        # já esta instalado no destino
         chmod 755 "$target" 2>/dev/null || true
     fi
 }
 
 # ---------------------------------------------------------------------------
-# Servico de inscricao automatica (HTTPS com token + certificado fixado)
+# Serviço de inscrição automática (HTTPS com token + certificado fixado)
 # ---------------------------------------------------------------------------
 
 set_env_value() {
@@ -711,7 +731,7 @@ def choose_hostname(base, client_id, pubkey_blob):
                         return conf.get("HOSTNAME", candidate)
             except OSError:
                 pass
-    raise RuntimeError("muitas maquinas com o mesmo nome base; escolha outro nome de computador")
+    raise RuntimeError("muitas máquinas com o mesmo nome base; escolha outro nome de computador")
 
 
 def run_add(hostname, pubkey):
@@ -725,20 +745,20 @@ def run_add(hostname, pubkey):
             timeout=60,
         )
     except subprocess.TimeoutExpired:
-        raise RuntimeError("tempo esgotado ao provisionar a maquina no servidor")
+        raise RuntimeError("tempo esgotado ao provisionar a máquina no servidor")
     out = proc.stdout or ""
     if proc.returncode != 0:
         msg = ""
         for line in out.splitlines():
-            if line.startswith("ERRO:"):
+            if line.startswith("erro:"):
                 msg = line[5:].strip()
                 break
         if not msg:
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            msg = lines[-1] if lines else "falha ao provisionar a maquina no servidor"
+            msg = lines[-1] if lines else "falha ao provisionar a máquina no servidor"
         raise RuntimeError(msg)
-    m_user = re.search(r"Usuario SSH\s*:\s*(\S+)", out)
-    m_port = re.search(r"Porta remota\s*:\s*(\d+)", out)
+    m_user = re.search(r"Usu[aá]rio SSH\s*:?\s+(\S+)", out)
+    m_port = re.search(r"Porta remota\s*:?\s+(\d+)", out)
     if not m_user or not m_port:
         raise RuntimeError("resposta inesperada do servidor ao provisionar")
     return m_user.group(1), int(m_port.group(1))
@@ -816,11 +836,11 @@ class EnrollHandler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self._send_json(200, {"ok": True, "service": "remote-proxy-enroll"})
         else:
-            self._send_json(404, {"ok": False, "error": "nao encontrado"})
+            self._send_json(404, {"ok": False, "error": "não encontrado"})
 
     def do_POST(self):
         if self.path != "/enroll":
-            self._send_json(404, {"ok": False, "error": "nao encontrado"})
+            self._send_json(404, {"ok": False, "error": "não encontrado"})
             return
         ip = self.client_address[0] if self.client_address else "?"
         if is_rate_limited(ip):
@@ -829,23 +849,23 @@ class EnrollHandler(BaseHTTPRequestHandler):
         token = self.headers.get("X-Enroll-Token", "")
         if not ENROLL_TOKEN or not hmac.compare_digest(token, ENROLL_TOKEN):
             record_failure(ip)
-            self._send_json(403, {"ok": False, "error": "token de inscricao invalido"})
+            self._send_json(403, {"ok": False, "error": "token de inscrição inválido"})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
         if length <= 0 or length > MAX_BODY:
-            self._send_json(413 if length > MAX_BODY else 400, {"ok": False, "error": "corpo da requisicao invalido"})
+            self._send_json(413 if length > MAX_BODY else 400, {"ok": False, "error": "corpo da requisicao inválido"})
             return
         try:
             raw = self.rfile.read(length)
             data = json.loads(raw.decode("utf-8"))
         except Exception:
-            self._send_json(400, {"ok": False, "error": "JSON invalido"})
+            self._send_json(400, {"ok": False, "error": "JSON inválido"})
             return
         if not isinstance(data, dict):
-            self._send_json(400, {"ok": False, "error": "JSON invalido"})
+            self._send_json(400, {"ok": False, "error": "JSON inválido"})
             return
 
         pubkey = str(data.get("pubkey") or "").strip()
@@ -857,7 +877,7 @@ class EnrollHandler(BaseHTTPRequestHandler):
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in pubkey)
             or not KEY_RE.match(pubkey)
         ):
-            self._send_json(400, {"ok": False, "error": "chave publica invalida"})
+            self._send_json(400, {"ok": False, "error": "chave pública invalida"})
             return
         key_parts = pubkey.split(None, 2)
         pubkey_blob = key_parts[1]
@@ -873,7 +893,7 @@ class EnrollHandler(BaseHTTPRequestHandler):
                 existing_conf = os.path.join(
                     ENROLL_REGISTRY_DIR, username_for(hostname) + ".conf"
                 )
-                # O limite vale para novas maquinas; uma maquina ja cadastrada
+                # O limite vale para novas máquinas; uma máquina já cadastrada
                 # (mesmo client_id/chave) continua podendo se re-registrar e
                 # rotacionar a propria chave mesmo com o limite atingido.
                 if not os.path.exists(existing_conf) and registry_host_count() >= ENROLL_MAX_HOSTS:
@@ -881,13 +901,13 @@ class EnrollHandler(BaseHTTPRequestHandler):
                         403,
                         {
                             "ok": False,
-                            "error": "limite de maquinas cadastradas atingido (%d)" % ENROLL_MAX_HOSTS,
+                            "error": "limite de máquinas cadastradas atingido (%d)" % ENROLL_MAX_HOSTS,
                         },
                     )
                     return
                 username, port = run_add(hostname, pubkey)
                 if not re.match(r"^tun_[a-z0-9_]+$", username):
-                    raise RuntimeError("nome de usuario retornado pelo servidor e invalido")
+                    raise RuntimeError("nome de usuário retornado pelo servidor e inválido")
                 write_client_id(username, client_id)
                 conf = read_conf(os.path.join(ENROLL_REGISTRY_DIR, username + ".conf")) or {}
                 final_host = conf.get("HOSTNAME", hostname)
@@ -907,7 +927,7 @@ class EnrollHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             sys.stderr.write("erro interno no /enroll: %r\n" % (exc,))
             sys.stderr.flush()
-            self._send_json(500, {"ok": False, "error": "falha interna no servico de inscricao"})
+            self._send_json(500, {"ok": False, "error": "falha interna no serviço de inscrição"})
 
 
 class TLSServer(ThreadingHTTPServer):
@@ -944,7 +964,7 @@ class TLSServer(ThreadingHTTPServer):
 
 def main():
     if not ENROLL_TOKEN:
-        sys.exit("ENROLL_TOKEN vazio; configure o servico com remote-proxy setup")
+        sys.exit("ENROLL_TOKEN vazio; configure o serviço com remote-proxy setup")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -971,7 +991,7 @@ restart_enroll_service() {
         systemctl restart "$ENROLL_SERVICE_NAME" >/dev/null 2>&1 && systemctl is-active --quiet "$ENROLL_SERVICE_NAME"
         return $?
     fi
-    warn "systemd nao esta rodando; reinicie manualmente o servico de inscricao para aplicar a alteracao."
+    warn "systemd não esta rodando; reinicie manualmente o serviço de inscrição para aplicar a alteracao."
     return 1
 }
 
@@ -981,7 +1001,7 @@ resolve_enroll_port() {
         port="$DEFAULT_ENROLL_PORT"
     fi
     if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1024 || port > 65535 )); then
-        die "porta de inscricao invalida: $port (use um numero entre 1024 e 65535)."
+        die "porta de inscrição invalida: $port (use um número entre 1024 e 65535)."
     fi
     echo "$port"
 }
@@ -989,7 +1009,7 @@ resolve_enroll_port() {
 validate_max_hosts() {
     local value="$1"
     if ! [[ "$value" =~ ^[0-9]+$ ]] || (( value < 1 || value > MAX_HOSTS_CAP )); then
-        die "limite de maquinas invalido: $value (use um numero entre 1 e $MAX_HOSTS_CAP)."
+        die "limite de máquinas inválido: $value (use um número entre 1 e $MAX_HOSTS_CAP)."
     fi
     echo "$value"
 }
@@ -1007,14 +1027,14 @@ install_enroll_ssh_user() {
     nologin="$(find_nologin)"
     if ! getent group "$ENROLL_SSH_USER" >/dev/null 2>&1; then
         groupadd --system "$ENROLL_SSH_USER" 2>/dev/null || groupadd "$ENROLL_SSH_USER" || {
-            warn "nao foi possivel criar o grupo $ENROLL_SSH_USER."
+            warn "não foi possível criar o grupo $ENROLL_SSH_USER."
             return 1
         }
     fi
     if ! id "$ENROLL_SSH_USER" >/dev/null 2>&1; then
         useradd --system --gid "$ENROLL_SSH_USER" --shell "$nologin" --create-home \
             --home-dir "/home/$ENROLL_SSH_USER" "$ENROLL_SSH_USER" || {
-            warn "nao foi possivel criar o usuario $ENROLL_SSH_USER."
+            warn "não foi possível criar o usuário $ENROLL_SSH_USER."
             return 1
         }
     else
@@ -1026,7 +1046,7 @@ install_enroll_ssh_user() {
     if [[ ! -s "$ENROLL_SSH_KEY" || ! -s "$ENROLL_SSH_PUB" ]]; then
         rm -f "$ENROLL_SSH_KEY" "$ENROLL_SSH_PUB"
         ssh-keygen -q -t ed25519 -N '' -f "$ENROLL_SSH_KEY" -C "remote-proxy-enroll" >/dev/null 2>&1 || {
-            warn "falha ao gerar a chave SSH de inscricao."
+            warn "falha ao gerar a chave SSH de inscrição."
             return 1
         }
     fi
@@ -1034,7 +1054,7 @@ install_enroll_ssh_user() {
     chmod 644 "$ENROLL_SSH_PUB"
 
     pub_content="$(head -n 1 "$ENROLL_SSH_PUB" | tr -d '\r')"
-    [[ -n "$pub_content" ]] || { warn "chave publica de inscricao vazia."; return 1; }
+    [[ -n "$pub_content" ]] || { warn "chave pública de inscrição vazia."; return 1; }
 
     home_dir="/home/$ENROLL_SSH_USER"
     ssh_dir="$home_dir/.ssh"
@@ -1044,7 +1064,7 @@ install_enroll_ssh_user() {
     chown "$ENROLL_SSH_USER:$ENROLL_SSH_USER" "$home_dir" "$ssh_dir" 2>/dev/null || true
 
     # Esta chave so pode abrir um encaminhamento local para o HTTPS de
-    # inscricao em 127.0.0.1:<porta>. Nao da shell e nao acessa mais nada.
+    # inscrição em 127.0.0.1:<porta>. Não da shell e não acessa mais nada.
     key_line="restrict,port-forwarding,permitopen=\"127.0.0.1:${port}\" ${pub_content}"
     printf '%s\n' "$key_line" > "$auth"
     chmod 600 "$auth"
@@ -1069,7 +1089,7 @@ install_enrollment() {
 
     validate_max_hosts "$max_hosts" >/dev/null
     if ! [[ "$bind" =~ ^[A-Za-z0-9.:_-]+$ ]]; then
-        die "endereco de bind da inscricao invalido: $bind"
+        die "endereço de bind da inscrição inválido: $bind"
     fi
     python_bin="$(command -v python3)"
     openssl_bin="$(command -v openssl)"
@@ -1083,12 +1103,12 @@ install_enrollment() {
     if [[ ! -s "$cert" || ! -s "$key" ]]; then
         "$openssl_bin" req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
             -keyout "$key" -out "$cert" -subj "/CN=remote-proxy-enroll" >/dev/null 2>&1 \
-            || die "falha ao gerar certificado TLS do servico de inscricao."
+            || die "falha ao gerar certificado TLS do serviço de inscrição."
         chmod 600 "$key"
         chmod 644 "$cert"
     fi
     fp="$(cert_fingerprint "$cert")"
-    [[ "$fp" =~ ^[0-9a-f]{64}$ ]] || die "nao foi possivel calcular o fingerprint do certificado de inscricao."
+    [[ "$fp" =~ ^[0-9a-f]{64}$ ]] || die "não foi possível calcular o fingerprint do certificado de inscrição."
 
     token="$(get_env_value "$ENROLL_ENV" ENROLL_TOKEN || true)"
     if [[ -z "$token" ]]; then
@@ -1103,9 +1123,9 @@ install_enrollment() {
         host="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo 127.0.0.1)"
     fi
     orig_host="$host"
-    host="$(normalize_enroll_host "$host")" || die "host de inscricao invalido: $orig_host (use hostname/IPv4 ou [IPv6], sem esquema/porta; ou defina REMOTE_PROXY_ENROLL_HOST)."
+    host="$(normalize_enroll_host "$host")" || die "host de inscrição inválido: $orig_host (use hostname/IPv4 ou [IPv6], sem esquema/porta; ou defina REMOTE_PROXY_ENROLL_HOST)."
 
-    install_enroll_ssh_user "$port" || warn "nao foi possivel preparar o usuario de encaminhamento da inscricao ($ENROLL_SSH_USER); o modo direto HTTPS continua disponivel."
+    install_enroll_ssh_user "$port" || warn "não foi possível preparar o usuário de encaminhamento da inscrição ($ENROLL_SSH_USER); o modo direto HTTPS continua disponivel."
 
     local tmp
     tmp="$(mktemp)"
@@ -1147,18 +1167,18 @@ WantedBy=multi-user.target
 EOF
         chmod 644 "$unit_path"
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl enable "$ENROLL_SERVICE_NAME" >/dev/null 2>&1 || warn "nao foi possivel habilitar $ENROLL_SERVICE_NAME."
+        systemctl enable "$ENROLL_SERVICE_NAME" >/dev/null 2>&1 || warn "não foi possível habilitar $ENROLL_SERVICE_NAME."
         if systemctl restart "$ENROLL_SERVICE_NAME" >/dev/null 2>&1 && systemctl is-active --quiet "$ENROLL_SERVICE_NAME"; then
             if [[ "$bind" == "127.0.0.1" ]]; then
-                say "Servico de inscricao ativo em https://127.0.0.1:$port (systemd: $ENROLL_SERVICE_NAME)."
+                detail "Serviço de inscrição ativo em https://127.0.0.1:$port (systemd: $ENROLL_SERVICE_NAME)."
             else
-                say "Servico de inscricao ativo em https://$host:$port (systemd: $ENROLL_SERVICE_NAME)."
+                detail "Serviço de inscrição ativo em https://$host:$port (systemd: $ENROLL_SERVICE_NAME)."
             fi
         else
-            warn "o servico $ENROLL_SERVICE_NAME nao subiu; veja: journalctl -u $ENROLL_SERVICE_NAME"
+            { warn "o serviço $ENROLL_SERVICE_NAME não subiu."; hint "journalctl -u $ENROLL_SERVICE_NAME"; }
         fi
     else
-        warn "systemd nao esta rodando; servico de inscricao nao foi iniciado (arquivos em $ENROLL_DIR)."
+        warn "systemd não esta rodando; serviço de inscrição não foi iniciado (arquivos em $ENROLL_DIR)."
     fi
 }
 
@@ -1200,7 +1220,7 @@ PY
 }
 
 print_invite_block() {
-    local host_override="${1:-}" port token fp ssh_port host iroh_id invite
+    local host_override="${1:-}" port token fp ssh_port host iroh_id invite mode note
     [[ -s "$ENROLL_ENV" ]] || return 0
     port="$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)"
     token="$(get_env_value "$ENROLL_ENV" ENROLL_TOKEN || true)"
@@ -1212,47 +1232,128 @@ print_invite_block() {
 
     if [[ -n "$iroh_id" && -s "$ENROLL_SSH_KEY" ]]; then
         invite="$(build_invite_string "" "$port" "$token" "$fp" "${ssh_port:-22}" "$iroh_id")"
-
-        cat <<EOF
-
-Inscricao automatica de maquinas Windows (P2P via Iroh):
-  Endpoint Iroh : $iroh_id
-  No Windows, execute esta linha no PowerShell (uma vez por maquina):
-
-  \$env:REMOTE_PROXY_INVITE='$invite'; iex (irm $REPO_RAW_BASE/windows/setup.ps1)
-
-  Funciona sem IP publico e sem abrir/encaminhar portas: o cliente baixa o
-  iroh-ssh (checksum verificado), gera a chave, se registra sozinho via tunel
-  P2P e ja conecta. Nada precisa ser rodado aqui por maquina.
-  Requer apenas saida para a internet (UDP/QUIC) no servidor e no Windows.
-
-  Gerenciar / rotacionar o convite:
-      sudo remote-proxy list
-      sudo remote-proxy invite --rotate
-      sudo remote-proxy invite --rotate --keep maq1,maq2
-EOF
-        return 0
+        mode="P2P via Iroh"
+        note="Não precisa de IP público nem de port forwarding."
+    else
+        [[ -n "$host" ]] || return 0
+        invite="$(build_invite_string "$host" "$port" "$token" "$fp" "${ssh_port:-22}" "")"
+        mode="HTTPS direto"
+        note="O serviço precisa estar acessível em https://$host:$port a partir do Windows."
     fi
 
-    [[ -n "$host" ]] || return 0
-    invite="$(build_invite_string "$host" "$port" "$token" "$fp" "${ssh_port:-22}" "")"
+    header "Windows ($mode)"
+    say "  Execute no PowerShell da máquina, uma vez:"
+    say ""
+    printf '  %s$env:REMOTE_PROXY_INVITE='\''%s'\''; iex (irm %s/windows/setup.ps1)%s\n' \
+        "$C_CMD" "$invite" "$REPO_RAW_BASE" "$C_RESET"
+    say ""
+    say "  $note"
+}
 
-    cat <<EOF
+# Porta de exemplo para a secao "Proxy": primeira maquina online, senao a primeira cadastrada.
+example_proxy_port() {
+    local conf REMOTE_PORT first=""
+    shopt -s nullglob
+    for conf in "$REGISTRY_DIR"/*.conf; do
+        REMOTE_PORT=""
+        # shellcheck disable=SC1090
+        source "$conf" 2>/dev/null || continue
+        [[ -n "${REMOTE_PORT:-}" ]] || continue
+        [[ -n "$first" ]] || first="$REMOTE_PORT"
+        if port_is_online "$REMOTE_PORT"; then printf '%s' "$REMOTE_PORT"; shopt -u nullglob; return 0; fi
+    done
+    shopt -u nullglob
+    printf '%s' "${first:-<porta>}"
+}
 
-Inscricao automatica de maquinas Windows (modo direto HTTPS):
-  Servico HTTPS : https://$host:$port/enroll (certificado fixado por fingerprint)
-  No Windows, execute esta linha no PowerShell (uma vez por maquina):
+port_is_online() {
+    command -v ss >/dev/null 2>&1 || return 1
+    ss -ltnH "sport = :${1}" 2>/dev/null | grep -qE "(127\.0\.0\.1|\[::1\]):${1}\b"
+}
 
-  \$env:REMOTE_PROXY_INVITE='$invite'; iex (irm $REPO_RAW_BASE/windows/setup.ps1)
+print_proxy_block() {
+    local p
+    p="$(example_proxy_port)"
+    header "Proxy"
+    say "  Cada máquina conectada abre um SOCKS5 neste servidor (127.0.0.1:<porta>)."
+    say "  O tráfego sai pela internet da máquina Windows. Portas: remote-proxy list"
+    say ""
+    say "  curl --socks5-hostname 127.0.0.1:$p https://ifconfig.me"
+    say "  export ALL_PROXY=socks5h://127.0.0.1:$p"
+    say ""
+    say "  Use socks5h (e --socks5-hostname) para resolver DNS pela máquina Windows."
+}
 
-  O cliente gera a chave, se registra sozinho neste servidor e ja conecta.
-  Nada precisa ser rodado aqui por maquina. O servico precisa estar acessivel
-  em https://$host:$port a partir do Windows (firewall/NAT).
-  Gerenciar / rotacionar o convite:
-      sudo remote-proxy list
-      sudo remote-proxy invite --rotate
-      sudo remote-proxy invite --rotate --keep maq1,maq2
-EOF
+print_commands_block() {
+    header "Comandos"
+    say "  remote-proxy list                 máquinas e status"
+    say "  remote-proxy invite --rotate      novo convite (invalida os anteriores)"
+    say "  remote-proxy add <nome> [porta]   cadastro manual, sem convite"
+    say "  remote-proxy remove <nome>        remove uma máquina"
+}
+
+print_overview() {
+    [[ -s "$ENROLL_ENV" ]] || die "O servidor ainda não foi configurado." "remote-proxy setup"
+    print_invite_block
+    print_proxy_block
+    print_machines_block
+    print_commands_block
+}
+
+print_machines_block() {
+    local n=0 on=0 conf REMOTE_PORT
+    shopt -s nullglob
+    for conf in "$REGISTRY_DIR"/*.conf; do
+        REMOTE_PORT=""
+        # shellcheck disable=SC1090
+        source "$conf" 2>/dev/null || continue
+        [[ -n "${REMOTE_PORT:-}" ]] || continue
+        n=$((n + 1))
+        if port_is_online "$REMOTE_PORT"; then on=$((on + 1)); fi
+    done
+    shopt -u nullglob
+    header "Máquinas"
+    if (( n == 0 )); then
+        say "  Nenhuma ainda. Rode o comando do Windows acima."
+    else
+        if (( n == 1 )); then say "  1 máquina cadastrada, $on online."; else say "  $n máquinas cadastradas, $on online."; fi
+    fi
+}
+
+
+print_windows_command_only() {
+    local port token fp ssh_port host iroh_id invite
+    [[ -s "$ENROLL_ENV" ]] || die "O servidor ainda não foi configurado." "remote-proxy setup"
+
+    port="$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)"
+    token="$(get_env_value "$ENROLL_ENV" ENROLL_TOKEN || true)"
+    fp="$(get_env_value "$ENROLL_ENV" ENROLL_FINGERPRINT || true)"
+    ssh_port="$(get_env_value "$ENROLL_ENV" ENROLL_SSH_PORT || true)"
+    host="$(get_env_value "$ENROLL_ENV" ENROLL_HOST || true)"
+    iroh_id="$(get_env_value "$ENROLL_ENV" ENROLL_IROH_ID || true)"
+
+    [[ -n "$port" && -n "$token" && -n "$fp" ]] || die "Configuração de inscrição incompleta." "remote-proxy setup"
+
+    if [[ -n "$iroh_id" && -s "$ENROLL_SSH_KEY" ]]; then
+        invite="$(build_invite_string "" "$port" "$token" "$fp" "${ssh_port:-22}" "$iroh_id")"
+    else
+        [[ -n "$host" ]] || die "Host de inscrição não configurado." "remote-proxy setup"
+        invite="$(build_invite_string "$host" "$port" "$token" "$fp" "${ssh_port:-22}" "")"
+    fi
+
+    # Reutiliza exatamente o mesmo bloco exibido pelo setup, sem repetir
+    # o resumo do servidor nem expor novamente o Endpoint ID.
+    print_invite_block
+}
+
+cmd_windows() {
+    require_root
+    print_windows_command_only
+}
+
+cmd_overview() {
+    require_root
+    print_overview
 }
 
 registry_conf_hostname() {
@@ -1310,19 +1411,19 @@ cmd_invite() {
         case "$arg" in
             --rotate|rotate) rotate=1 ;;
             --keep|--manter)
-                (( $# > 0 )) || die "faltou a lista de maquinas apos $arg."
+                (( $# > 0 )) || die "faltou a lista de máquinas apos $arg."
                 keep_specs+=("$1")
                 shift
                 ;;
             --keep=*) keep_specs+=("${arg#*=}") ;;
             --revoke|--remover)
-                (( $# > 0 )) || die "faltou a lista de maquinas apos $arg."
+                (( $# > 0 )) || die "faltou a lista de máquinas apos $arg."
                 revoke_specs+=("$1")
                 shift
                 ;;
             --revoke=*) revoke_specs+=("${arg#*=}") ;;
             --max-hosts|--limite)
-                (( $# > 0 )) || die "faltou o numero de maquinas apos $arg."
+                (( $# > 0 )) || die "faltou o número de máquinas apos $arg."
                 max_hosts="$1"
                 shift
                 ;;
@@ -1344,9 +1445,9 @@ cmd_invite() {
         esac
     done
 
-    [[ -s "$ENROLL_ENV" ]] || die "servico de inscricao nao configurado; rode: sudo remote-proxy setup"
+    [[ -s "$ENROLL_ENV" ]] || die "O serviço de inscrição ainda não foi configurado. Execute: remote-proxy setup"
     if (( ${#keep_specs[@]} > 0 && ${#revoke_specs[@]} > 0 )); then
-        die "use --keep ou --revoke, nao os dois juntos."
+        die "use --keep ou --revoke, não os dois juntos."
     fi
     if (( (${#keep_specs[@]} > 0 || ${#revoke_specs[@]} > 0) && ! rotate )); then
         die "--keep/--revoke devem ser usados junto com --rotate."
@@ -1355,7 +1456,7 @@ cmd_invite() {
         max_hosts="$(validate_max_hosts "$max_hosts")"
     fi
 
-    # Resolve e valida todas as selecoes ANTES de alterar token/chave/servico.
+    # Resolve e valida todas as selecoes ANTES de alterar token/chave/serviço.
     if (( ${#keep_specs[@]} > 0 )); then
         for spec in "${keep_specs[@]}"; do
             parts=()
@@ -1366,7 +1467,7 @@ cmd_invite() {
                 [[ -n "$part" ]] || continue
                 found_any=1
                 canonical="$(resolve_registry_target "$part")" \
-                    || die "maquina nao encontrada no registro: $part (nada foi alterado)."
+                    || die "máquina não encontrada no registro: $part (nada foi alterado)."
                 if [[ -z "${seen_keep[$canonical]+x}" ]]; then
                     seen_keep["$canonical"]=1
                     keep_hosts+=("$canonical")
@@ -1385,7 +1486,7 @@ cmd_invite() {
                 [[ -n "$part" ]] || continue
                 found_any=1
                 canonical="$(resolve_registry_target "$part")" \
-                    || die "maquina nao encontrada no registro: $part (nada foi alterado)."
+                    || die "máquina não encontrada no registro: $part (nada foi alterado)."
                 if [[ -z "${seen_revoke[$canonical]+x}" ]]; then
                     seen_revoke["$canonical"]=1
                     revoke_hosts+=("$canonical")
@@ -1420,21 +1521,18 @@ cmd_invite() {
         if [[ -n "$iroh_id" ]]; then
             enroll_port="$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)"
             rotate_enroll_ssh_key "${enroll_port:-$DEFAULT_ENROLL_PORT}" \
-                || warn "nao foi possivel rotacionar a chave SSH de inscricao."
+                || warn "não foi possível rotacionar a chave SSH de inscrição."
         fi
-        say "Token de inscricao rotacionado (convites antigos nao funcionam mais)."
-        if [[ -n "$iroh_id" ]]; then
-            say "Chave SSH de inscricao rotacionada (sessoes rpenroll encerradas)."
-        fi
+        success "Convite rotacionado. Convites anteriores foram invalidados."
     fi
     if [[ -n "$max_hosts" ]]; then
         set_env_value "$ENROLL_ENV" ENROLL_MAX_HOSTS "$max_hosts"
-        say "Limite de maquinas cadastradas atualizado para $max_hosts."
+        detail "Limite de máquinas cadastradas atualizado para $max_hosts."
     fi
     if (( ${#keep_hosts[@]} > 0 )); then
-        say "Maquinas mantidas: ${keep_hosts[*]}"
+        detail "Máquinas mantidas: ${keep_hosts[*]}"
         if (( ${#to_remove[@]} == 0 )); then
-            say "Nenhuma maquina precisou ser removida."
+            detail "Nenhuma máquina precisou ser removida."
         fi
     fi
     if (( ${#to_remove[@]} > 0 )); then
@@ -1447,13 +1545,13 @@ cmd_invite() {
     fi
     if [[ -n "$host" ]]; then
         local orig_host="$host"
-        host="$(normalize_enroll_host "$host")" || die "host invalido: $orig_host (use hostname/IPv4 ou [IPv6], sem esquema/porta)."
+        host="$(normalize_enroll_host "$host")" || die "host inválido: $orig_host (use hostname/IPv4 ou [IPv6], sem esquema/porta)."
         set_env_value "$ENROLL_ENV" ENROLL_HOST "$host"
     fi
     print_invite_block "$host"
     if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
         if ! systemctl is-active --quiet "$ENROLL_SERVICE_NAME"; then
-            warn "o servico $ENROLL_SERVICE_NAME nao esta ativo; rode: sudo systemctl start $ENROLL_SERVICE_NAME"
+            { warn "o serviço $ENROLL_SERVICE_NAME não está ativo."; hint "systemctl start $ENROLL_SERVICE_NAME"; }
         fi
     fi
 }
@@ -1475,7 +1573,7 @@ cmd_setup() {
     port="$(detect_ssh_port)"
     IROH_ENDPOINT_ID=""
     if install_iroh "$port"; then
-        iroh_status="ativo (Endpoint ID $IROH_ENDPOINT_ID)"
+        iroh_status="ativo"
     else
         iroh_status="indisponivel; usando HTTPS direto"
     fi
@@ -1494,47 +1592,21 @@ cmd_setup() {
         open_firewall "$port"
     else
         open_firewall "$port" "$enroll_port"
-        fw_note="$fw_note + inscricao ${enroll_port}/tcp"
+        fw_note="$fw_note + inscrição ${enroll_port}/tcp"
     fi
 
     ips="$(detect_local_ip)"
     if [[ -x /usr/local/bin/remote-proxy ]]; then
         cli_status="/usr/local/bin/remote-proxy"
     else
-        cli_status="nao instalada (use o caminho deste script)"
+        cli_status="não instalada (use o caminho deste script)"
     fi
 
-    cat <<EOF
-
-============================================================
- Servidor configurado com sucesso!
-------------------------------------------------------------
- Porta SSH          : $port
- Config sshd        : $SSHD_CONFIG_PATH
- CLI instalada      : $cli_status
- Firewall           : $fw_note (liberadas quando detectado)
- IP local detectado : ${ips:-nao detectado}
- Iroh P2P           : $iroh_status
- Inscricao HTTPS    : ${bind}:${enroll_port}
- Limite de maquinas: $max_hosts
-============================================================
-
- Proximos passos:
-  1. No Windows, rode a linha de convite mostrada abaixo (auto-registro).
-     Nao e necessario rodar nenhum comando aqui no servidor por maquina.
-
-  2. Alternativa manual (sem o servico de inscricao):
-     no Windows use iex (irm $REPO_RAW_BASE/windows/setup.ps1) sem convite,
-     ele mostrara a chave publica; aqui rode:
-       sudo remote-proxy add <hostname> [porta|auto] '<chave-publica>'
-
-  Gerenciar maquinas:
-      sudo remote-proxy list
-      sudo remote-proxy remove <hostname>
-      sudo remote-proxy invite --rotate
-============================================================
-EOF
-    print_invite_block
+    header "Servidor configurado"
+    printf '  SSH         porta %s\n' "$port"
+    printf '  Iroh P2P    %s\n' "$iroh_status"
+    printf '  Inscrição   %s:%s\n' "$bind" "$enroll_port"
+    print_overview
 }
 
 # ---------------------------------------------------------------------------
@@ -1544,20 +1616,20 @@ EOF
 read_pubkey() {
     local arg="${1:-}" content=""
     if [[ -n "$arg" && "$arg" != "-" ]]; then
-        [[ -f "$arg" ]] || die "chave publica nao encontrada em $arg"
+        [[ -f "$arg" ]] || die "chave pública não encontrada em $arg"
         content="$(tr -d '\r' < "$arg" | head -n 1)"
     elif [[ "$arg" == "-" || ! -t 0 ]]; then
         content="$(tr -d '\r' | head -n 1)"
     else
-        printf 'Cole a chave publica da maquina Windows (linha ssh-ed25519 ...):\n> ' >&2
+        printf 'Cole a chave pública da máquina Windows (linha ssh-ed25519 ...):\n> ' >&2
         IFS= read -r content || true
     fi
 
     # Remove espacos nas pontas
     content="$(printf '%s' "$content" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-    [[ -n "$content" ]] || die "nenhuma chave publica informada."
+    [[ -n "$content" ]] || die "nenhuma chave pública informada."
     if ! [[ "$content" =~ ^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+([[:space:]].*)?$ ]]; then
-        die "formato de chave publica invalido (esperado: ssh-ed25519 AAAA... comentario)."
+        die "formato de chave pública inválido (esperado: ssh-ed25519 AAAA... comentario)."
     fi
     printf '%s' "$content"
 }
@@ -1598,14 +1670,14 @@ cmd_add() {
     local hostname_arg="${1:-}"
     [[ -n "$hostname_arg" ]] || die "uso: remote-proxy add <hostname> [porta|auto] [arquivo.pub|-]"
     if ! [[ "$hostname_arg" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]]; then
-        die "hostname invalido (use letras, numeros, ponto, hifen e underscore; ate 63 chars)."
+        die "hostname inválido (use letras, números, ponto, hifen e underscore; ate 63 chars)."
     fi
 
     local sanitized username
     sanitized="$(printf '%s' "$hostname_arg" | tr -cd 'a-zA-Z0-9_' | tr 'A-Z' 'a-z')"
-    [[ -n "$sanitized" ]] || die "hostname nao gera nome de usuario valido."
+    [[ -n "$sanitized" ]] || die "hostname não gera nome de usuário valido."
     username="tun_${sanitized}"
-    (( ${#username} <= 32 )) || die "hostname longo demais: o usuario SSH ficaria com mais de 32 caracteres. Use um nome com ate 28 caracteres."
+    (( ${#username} <= 32 )) || die "hostname longo demais: o usuário SSH ficaria com mais de 32 caracteres. Use um nome com ate 28 caracteres."
 
     mkdir -p "$REGISTRY_DIR"
     local registry_file="$REGISTRY_DIR/${username}.conf"
@@ -1614,7 +1686,7 @@ cmd_add() {
         local existing_host
         existing_host="$(awk -F= '$1 == "HOSTNAME" { print $2; exit }' "$registry_file")"
         if [[ "$existing_host" != "$hostname_arg" ]]; then
-            die "colisao: o usuario $username ja esta registrado para o hostname '$existing_host'. Escolha outro hostname."
+            die "colisao: o usuário $username já esta registrado para o hostname '$existing_host'. Escolha outro hostname."
         fi
     fi
 
@@ -1625,16 +1697,16 @@ cmd_add() {
             remote_port="$(awk -F= '$1 == "REMOTE_PORT" { print $2; exit }' "$registry_file")"
         fi
         if [[ -z "$remote_port" ]]; then
-            remote_port="$(next_free_port)" || die "nao ha portas livres na faixa 1024-65535."
+            remote_port="$(next_free_port)" || die "não ha portas livres na faixa 1024-65535."
         fi
     else
         remote_port="$port_arg"
     fi
     if ! [[ "$remote_port" =~ ^[0-9]+$ ]] || (( remote_port < 1024 || remote_port > 65535 )); then
-        die "porta remota invalida (use um numero entre 1024 e 65535)."
+        die "porta remota invalida (use um número entre 1024 e 65535)."
     fi
     if port_in_registry "$remote_port" "$registry_file"; then
-        die "a porta $remote_port ja esta registrada para outro host."
+        die "a porta $remote_port já esta registrada para outro host."
     fi
 
     local pubkey_content
@@ -1642,7 +1714,7 @@ cmd_add() {
     local pubkey_blob
     pubkey_blob="$(awk '{print $2}' <<< "$pubkey_content")"
 
-    # Nao permite reutilizar a mesma chave publica em outra maquina.
+    # Não permite reutilizar a mesma chave pública em outra máquina.
     shopt -s nullglob
     local f other_user other_auth
     for f in "$REGISTRY_DIR"/*.conf; do
@@ -1652,7 +1724,7 @@ cmd_add() {
         other_auth="/home/${other_user}/.ssh/authorized_keys"
         if [[ -f "$other_auth" ]] && grep -qF -- "$pubkey_blob" "$other_auth" 2>/dev/null; then
             shopt -u nullglob
-            die "esta chave publica ja esta em uso pela maquina $other_user. Gere uma chave exclusiva para cada maquina."
+            die "esta chave pública já esta em uso pela máquina $other_user. Gere uma chave exclusiva para cada máquina."
         fi
     done
     shopt -u nullglob
@@ -1661,11 +1733,11 @@ cmd_add() {
     nologin_path="$(find_nologin)"
 
     if id "$username" >/dev/null 2>&1; then
-        say "Aviso: usuario $username ja existe; reaproveitando." >&2
+        warn "usuário $username já existe; reaproveitando."
     else
         useradd --system --shell "$nologin_path" --create-home \
             --home-dir "/home/$username" --gid "$TUNNEL_GROUP" "$username"
-        say "Usuario $username criado."
+        detail "Usuário $username criado."
     fi
 
     local home_dir="/home/$username"
@@ -1678,8 +1750,8 @@ cmd_add() {
     local key_line
     key_line="restrict,port-forwarding,permitlisten=\"localhost:${remote_port}\" ${pubkey_content}"
 
-    # Uma unica chave por maquina: ao re-adicionar, a chave antiga e substituida.
-    # Se a chave realmente mudou, encerra sessoes antigas desse usuario.
+    # Uma unica chave por máquina: ao re-adicionar, a chave antiga e substituida.
+    # Se a chave realmente mudou, encerra sessoes antigas desse usuário.
     if [[ -f "$authorized_keys" ]] && [[ -s "$authorized_keys" ]] && ! grep -qF -- "$pubkey_blob" "$authorized_keys" 2>/dev/null; then
         if command -v pkill >/dev/null 2>&1; then
             pkill -u "$username" >/dev/null 2>&1 || true
@@ -1702,23 +1774,9 @@ PROVISIONED_AT=$(date -Iseconds)
 EOF
     chmod 644 "$registry_file"
 
-    cat <<EOF
-
-============================================================
- Host provisionado com sucesso
-------------------------------------------------------------
- Hostname logico : $hostname_arg
- Usuario SSH     : $username
- Porta remota    : $remote_port
- Proxy SOCKS5    : 127.0.0.1:$remote_port  (no servidor)
-============================================================
-Teste rapido (no servidor, com o tunel ativo):
-  curl --socks5-hostname 127.0.0.1:$remote_port https://ifconfig.me
-
-No cliente Windows, se ainda nao rodou o setup:
-  iex (irm $REPO_RAW_BASE/windows/setup.ps1)
-============================================================
-EOF
+    success "Máquina cadastrada: $hostname_arg"
+    printf '  Usuário SSH   %s\n  Porta remota  %s\n  SOCKS5        127.0.0.1:%s (neste servidor)\n' \
+        "$username" "$remote_port" "$remote_port"
 }
 
 # ---------------------------------------------------------------------------
@@ -1727,43 +1785,41 @@ EOF
 
 cmd_list() {
     if [[ ! -d "$REGISTRY_DIR" ]]; then
-        echo "Nenhum host provisionado ainda."
+        say "Nenhuma máquina cadastrada."
         return 0
     fi
 
-    local found=0
+    local found=0 conf HOSTNAME USERNAME REMOTE_PORT status status_label
     shopt -s nullglob
     local files=("$REGISTRY_DIR"/*.conf)
     shopt -u nullglob
-    (( ${#files[@]} > 0 )) || { echo "Nenhum host provisionado ainda."; return 0; }
+    if (( ${#files[@]} == 0 )); then
+        say "Nenhuma máquina cadastrada."
+        return 0
+    fi
 
-    printf "%-20s %-20s %-8s %-8s %-10s\n" "HOSTNAME" "USUARIO" "PORTA" "SOCKS" "STATUS"
-    printf -- "----------------------------------------------------------------------------\n"
+    printf '%-20s %-18s %-9s %s\n' "HOSTNAME" "SOCKS5" "STATUS" "USUÁRIO"
 
-    local conf HOSTNAME USERNAME REMOTE_PORT status
     for conf in "${files[@]}"; do
         HOSTNAME=""; USERNAME=""; REMOTE_PORT=""
         # shellcheck disable=SC1090
         source "$conf" 2>/dev/null || continue
         [[ -n "${REMOTE_PORT:-}" ]] || continue
+
         status="offline"
-        if command -v ss >/dev/null 2>&1; then
-            if ss -ltnH "sport = :${REMOTE_PORT}" 2>/dev/null | grep -qE "(127\.0\.0\.1|\[::1\]):${REMOTE_PORT}\b"; then
-                status="ATIVO"
-            fi
-        fi
-        printf "%-20s %-20s %-8s %-8s %-10s\n" \
-            "$HOSTNAME" "$USERNAME" "$REMOTE_PORT" "127.0.0.1:${REMOTE_PORT}" "$status"
+        if port_is_online "$REMOTE_PORT"; then status="online"; fi
+
+        printf '%-20s %-18s %-9s %s\n' \
+            "$HOSTNAME" "127.0.0.1:${REMOTE_PORT}" "$status" "$USERNAME"
         found=1
     done
 
-    (( found )) || echo "Nenhum host provisionado ainda."
+    (( found )) || say "Nenhuma máquina válida encontrada no registro."
 }
-
 cmd_remove() {
     require_root
     local target="${1:-}"
-    [[ -n "$target" ]] || die "uso: remote-proxy remove <hostname|usuario>"
+    [[ -n "$target" ]] || die "uso: remote-proxy remove <hostname|usuário>"
 
     local registry_file=""
     local f HOSTNAME USERNAME REMOTE_PORT
@@ -1780,8 +1836,8 @@ cmd_remove() {
     shopt -u nullglob
 
     if [[ -z "$registry_file" ]]; then
-        # Pode ser que o registro ja tenha sido apagado, mas o usuario exista,
-        # ou que o alvo tenha sido o nome do usuario/sem sanitizacao.
+        # Pode ser que o registro já tenha sido apagado, mas o usuário exista,
+        # ou que o alvo tenha sido o nome do usuário/sem sanitizacao.
         local candidate candidate_conf=""
         candidate="tun_$(printf '%s' "$target" | tr -cd 'a-zA-Z0-9_' | tr 'A-Z' 'a-z')"
         if [[ "$candidate" =~ ^tun_[a-z0-9_]+$ ]]; then
@@ -1803,7 +1859,7 @@ cmd_remove() {
                 HOSTNAME="$(awk -F= '$1 == "HOSTNAME" { print $2; exit }' "$registry_file" 2>/dev/null || true)"
             fi
         else
-            die "host nao encontrado no registro: $target"
+            die "máquina não encontrada no registro: $target"
         fi
     else
         USERNAME="${USERNAME:-}"
@@ -1811,10 +1867,10 @@ cmd_remove() {
     fi
 
     if [[ -z "${USERNAME:-}" ]] || ! [[ "$USERNAME" =~ ^tun_[a-z0-9_]+$ ]]; then
-        die "nome de usuario invalido no registro; abortando por seguranca."
+        die "nome de usuário inválido no registro; abortando por seguranca."
     fi
 
-    # Encerra qualquer processo/tunel ativo desse usuario
+    # Encerra qualquer processo/túnel ativo desse usuário
     if command -v pkill >/dev/null 2>&1; then
         pkill -u "$USERNAME" >/dev/null 2>&1 || true
     fi
@@ -1822,46 +1878,52 @@ cmd_remove() {
     if id "$USERNAME" >/dev/null 2>&1; then
         userdel -r "$USERNAME" >/dev/null 2>&1 || {
             warn "userdel -r falhou para $USERNAME; tentando sem remover home."
-            userdel "$USERNAME" >/dev/null 2>&1 || warn "nao foi possivel remover o usuario $USERNAME."
+            userdel "$USERNAME" >/dev/null 2>&1 || warn "não foi possível remover o usuário $USERNAME."
             rm -rf -- "/home/$USERNAME"
         }
     fi
 
     [[ -n "$registry_file" ]] && rm -f "$registry_file"
-    say "Host removido: ${HOSTNAME:-$target} (usuario $USERNAME)."
+    success "Máquina removida: ${HOSTNAME:-$target}."
 }
 
 usage() {
     cat <<EOF
-Uso: remote-proxy <comando> [args]
+Uso: remote-proxy [comando] [args]
+
+Sem argumentos: mostra o comando do Windows, como usar o proxy e as máquinas.
 
 Comandos:
-  setup                                      Configura o servidor (sshd, firewall, CLI, Iroh P2P, inscricao HTTPS)
+  setup                                      Configura o servidor (sshd, firewall, CLI, Iroh P2P, inscrição HTTPS)
+  windows                                    Mostra só o comando PowerShell para conectar uma máquina Windows
   invite [--rotate] [--keep h1,h2 | --revoke h3] [--max-hosts N] [host]
-                                             Mostra/rotaciona o convite e gerencia maquinas mantidas/revogadas
-  add <hostname> [porta|auto] [pubkey|-]     Provisiona uma maquina Windows manualmente (fallback sem inscricao)
-  list                                       Lista maquinas e status online/offline
-  remove <hostname|usuario>                  Remove uma maquina provisionada
+                                             Mostra/rotaciona o convite e gerencia máquinas mantidas/revogadas
+  add <hostname> [porta|auto] [pubkey|-]     Provisiona uma máquina Windows manualmente (fallback sem inscrição)
+  list                                       Lista máquinas e status online/offline
+  remove <hostname|usuário>                  Remove uma máquina provisionada
 
 Exemplos:
-  sudo remote-proxy setup
-  sudo remote-proxy invite
-  sudo remote-proxy invite --rotate
-  sudo remote-proxy invite --rotate --keep notebook-casa,pc-trabalho
-  sudo remote-proxy invite --rotate --revoke pc-antigo
-  sudo remote-proxy invite --max-hosts 20
-  sudo remote-proxy add notebook-casa auto /tmp/notebook-casa_key.pub
-  sudo remote-proxy add pc-trabalho 10002 -
-  sudo remote-proxy list
-  sudo remote-proxy remove notebook-casa
+  remote-proxy
+  remote-proxy setup
+  remote-proxy invite
+  remote-proxy invite --rotate
+  remote-proxy invite --rotate --keep notebook-casa,pc-trabalho
+  remote-proxy invite --rotate --revoke pc-antigo
+  remote-proxy invite --max-hosts 20
+  remote-proxy add notebook-casa auto /tmp/notebook-casa_key.pub
+  remote-proxy add pc-trabalho 10002 -
+  remote-proxy list
+  remote-proxy remove notebook-casa
 EOF
 }
 
 main() {
-    local cmd="${1:-setup}"
+    local cmd="${1:-overview}"
     if [[ $# -gt 0 ]]; then shift; fi
     case "$cmd" in
         setup|install) cmd_setup "$@" ;;
+        overview|status) cmd_overview "$@" ;;
+        windows|powershell|ps) cmd_windows "$@" ;;
         invite|convite|enroll-invite) cmd_invite "$@" ;;
         add|provision|provision_host) cmd_add "$@" ;;
         list|ls) cmd_list "$@" ;;

@@ -18,7 +18,7 @@ Existem três tipos de chave/identidade no `remote-proxy-tool`:
 No servidor, gere o convite:
 
 ```bash
-sudo remote-proxy invite
+remote-proxy invite
 ```
 
 No Windows, execute a linha mostrada (contém o token, o Endpoint ID do Iroh
@@ -58,7 +58,7 @@ ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\tunnel_key" -C "tunnel-notebook-
 Copie o conteúdo do `.pub` e registre no servidor:
 
 ```bash
-sudo remote-proxy add <hostname> <porta> '<chave-publica>'
+remote-proxy add <hostname> <porta> '<chave-publica>'
 ```
 
 Se estiver rodando o setup com PowerShell 7, o próprio script já usa a forma
@@ -73,7 +73,7 @@ sem criptografia).
 
 ```bash
 ssh-keygen -t ed25519 -f /tmp/notebook-casa_key -C "tunnel-notebook-casa" -N ""
-sudo remote-proxy add notebook-casa 10001 /tmp/notebook-casa_key.pub
+remote-proxy add notebook-casa 10001 /tmp/notebook-casa_key.pub
 ```
 
 Isso gera `/tmp/notebook-casa_key` (privada) e `/tmp/notebook-casa_key.pub`
@@ -85,7 +85,7 @@ Isso gera `/tmp/notebook-casa_key` (privada) e `/tmp/notebook-casa_key.pub`
 Se o convite vazar ou você quiser invalidar convites antigos:
 
 ```bash
-sudo remote-proxy invite --rotate
+remote-proxy invite --rotate
 ```
 
 O comando:
@@ -107,10 +107,10 @@ Use `--keep` (manter) ou `--revoke` (remover) junto com `--rotate`:
 
 ```bash
 # Mantém apenas maq1 e maq2; qualquer outra máquina registrada é removida
-sudo remote-proxy invite --rotate --keep maq1,maq2
+remote-proxy invite --rotate --keep maq1,maq2
 
 # Remove apenas maq3; as demais continuam registradas
-sudo remote-proxy invite --rotate --revoke maq3
+remote-proxy invite --rotate --revoke maq3
 ```
 
 - As máquinas mantidas continuam com a mesma chave, porta e túnel ativo
@@ -131,12 +131,12 @@ massa. Máquinas já cadastradas (mesmo `client_id` ou chave pública) ainda
 podem se re-registrar e rotacionar a própria chave com o limite atingido.
 
 ```bash
-sudo remote-proxy invite --max-hosts 20
+remote-proxy invite --max-hosts 20
 ```
 
 Isso altera apenas o limite (não rotaciona o convite nem desconecta
 máquinas). O valor também pode ser definido no próximo setup com
-`REMOTE_PROXY_MAX_HOSTS=20 sudo remote-proxy setup`.
+`REMOTE_PROXY_MAX_HOSTS=20 remote-proxy setup`.
 
 ## Rotacionar a chave de uma máquina
 
@@ -149,7 +149,7 @@ Role a chave de uma máquina específica (mantendo a mesma porta):
    ```
 2. Rode o setup novamente com um **convite válido** (se o anterior foi
    rotacionado, use o convite novo). Se estiver no modo manual, copie a nova
-   chave pública e use `sudo remote-proxy add <hostname> <porta> '<nova-chave>'`
+   chave pública e use `remote-proxy add <hostname> <porta> '<nova-chave>'`
    no servidor.
 
 O servidor identifica a mesma máquina pelo `client_id` e mantém usuário/porta,
@@ -159,7 +159,7 @@ encerra sessões antigas desse usuário. A chave antiga deixa de funcionar.
 ## Rotacionar a identidade Iroh do servidor
 
 O Endpoint ID é estável e só muda se você apagar
-`/etc/tunnel-tool/iroh/irohssh_ed25519*` e rodar `sudo remote-proxy setup`
+`/etc/tunnel-tool/iroh/irohssh_ed25519*` e rodar `remote-proxy setup`
 novamente. Se fizer isso, **todos os convites atuais ficam inválidos** (o
 Endpoint ID antigo some); gere um convite novo e rode o setup nas máquinas
 que ainda não estiverem registradas com a chave própria. As máquinas já
@@ -177,7 +177,7 @@ máquina é preservada se você não a apagar).
   quiser descartar máquinas não autorizadas sem afetar as demais).
 - Se uma máquina for formatada/vendida/comprometida, rode no servidor:
   ```bash
-  sudo remote-proxy remove <hostname>
+  remote-proxy remove <hostname>
   ```
   Isso encerra os processos, apaga o usuário SSH, a home e o registro.
 - O `remote-proxy-iroh.service` guarda a identidade Iroh em
