@@ -137,8 +137,33 @@ jobs:
 
           $sshLogPath = Join-Path $dir 'ssh.log'
           if (Test-Path -LiteralPath $sshLogPath) {
+            # ssh.exe mantem o -E ssh.log aberto; em alguns runners (AV/Defender
+            # escaneando o arquivo) a leitura esbarra em sharing violation por
+            # instantes. Tenta algumas vezes com FileShare.ReadWrite; se ainda
+            # assim nao der, so avisa - isto e so diagnostico, nao deve derrubar
+            # o job (o tunel ja foi validado acima pelo tunnel.log e pelo PID).
+            $sshTail = $null
+            for ($i = 0; $i -lt 5; $i++) {
+              try {
+                $stream = [System.IO.File]::Open($sshLogPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                try {
+                  $reader = New-Object System.IO.StreamReader($stream)
+                  $sshTail = $reader.ReadToEnd()
+                } finally {
+                  $stream.Dispose()
+                }
+                break
+              } catch {
+                Start-Sleep -Milliseconds 500
+              }
+            }
             Write-Host '--- ssh.log (tail) ---'
-            Write-Host ((Get-Content -LiteralPath $sshLogPath -Tail 15) -join "`n")
+            if ($null -ne $sshTail) {
+              $lines = $sshTail -split "`r?`n"
+              Write-Host (($lines | Select-Object -Last 15) -join "`n")
+            } else {
+              Write-Host '(ssh.log ocupado pelo processo ssh.exe/AV; pulando leitura - nao fatal)'
+            }
           }
 
           $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
