@@ -9,6 +9,9 @@
 # Uso:
 #   ./remote-proxy.sh                     # comandos de Windows/Linux, uso do proxy e maquinas
 #   ./remote-proxy.sh setup
+#   ./remote-proxy.sh windows             # so o comando PowerShell
+#   ./remote-proxy.sh linux               # so o comando bash
+#   ./remote-proxy.sh invite [--rotate]   # mostra/rotaciona o convite
 #   ./remote-proxy.sh add <hostname> [porta|auto|-] [arquivo.pub|-]
 #   ./remote-proxy.sh list
 #   ./remote-proxy.sh remove <hostname|usuário>
@@ -47,7 +50,7 @@ IROH_SHA256_X86_64="6e39a6b22f14d683598600350ca642d3b67fd0b0a2f2a7b29928ad6cdf03
 IROH_SHA256_AARCH64="4eb2855c0e4cdb07662f9a215dc623b8fc0b7837f6014b16ae6d2445187ae4e6"
 IROH_ENDPOINT_ID=""
 
-# Saida minimalista: sem cores nem simbolos; so o comando PowerShell ganha cor (em terminal).
+# Saida minimalista: sem cores nem simbolos; so os comandos para copiar ganham cor (em terminal).
 if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
     C_CMD=$'\033[33m'; C_RESET=$'\033[0m'
 else

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Proxy SOCKS5 local do remote-proxy-tool (egresso pela maquina hospedeira).
+"""Proxy SOCKS5 local do remote-proxy-tool (egresso pela máquina hospedeira).
 
-Escuta somente em loopback, aceita apenas CONNECT sem autenticacao, resolve
-nomes DNS nesta maquina e faz o relay TCP. E iniciado pelo tunnel.sh; o
-tunel SSH reverso (-R) encaminha a porta remota do servidor ate este proxy,
-garantindo que o trafego saia pela internet DESTA maquina (nao do servidor).
+Escuta somente em loopback, aceita apenas CONNECT sem autenticação, resolve
+nomes DNS nesta máquina e faz o relay TCP. É iniciado pelo tunnel.sh; o
+túnel SSH reverso (-R) encaminha a porta remota do servidor até este proxy,
+garantindo que o tráfego saia pela internet DESTA máquina (não do servidor).
 """
 
 import argparse
@@ -27,7 +27,7 @@ def recv_exact(sock, count):
     while remaining > 0:
         data = sock.recv(remaining)
         if not data:
-            raise EOFError("conexao encerrada")
+            raise EOFError("conexão encerrada")
         chunks.append(data)
         remaining -= len(data)
     return b"".join(chunks)
@@ -180,13 +180,13 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1")
     args = parser.parse_args()
     if args.bind != "127.0.0.1":
-        sys.exit("erro: o SOCKS5 local so pode escutar em 127.0.0.1")
+        sys.exit("erro: o SOCKS5 local só pode escutar em 127.0.0.1")
     if args.port < 1 or args.port > 65535:
-        sys.exit("erro: porta SOCKS5 invalida")
+        sys.exit("erro: porta SOCKS5 inválida")
     try:
         server = Socks5Server((args.bind, args.port), Socks5Handler)
     except OSError as exc:
-        sys.exit("erro: nao foi possivel abrir o SOCKS5 em %s:%s: %s" % (args.bind, args.port, exc))
+        sys.exit("erro: não foi possível abrir o SOCKS5 em %s:%s: %s" % (args.bind, args.port, exc))
 
     def handle_signal(_signum, _frame):
         raise KeyboardInterrupt

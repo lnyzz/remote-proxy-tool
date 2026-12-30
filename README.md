@@ -87,14 +87,16 @@ públicos para atravessar NAT quando não há conexão direta.
 - O convite contém o Endpoint ID, um token e uma **chave SSH de inscrição
   restrita** (`rpenroll`). Essa chave só pode abrir um encaminhamento local
   para a porta de inscrição; não dá shell nem acesso a mais nada.
-- O `setup.ps1` (Windows) ou `setup.sh` (Linux) baixa o `iroh-ssh` (com
-  SHA-256 conferido), usa essa chave temporariamente para encaminhar o HTTPS
-  de inscrição pelo túnel P2P, envia a chave pública da máquina e o nome do
-  computador ao servidor (validando o certificado por fingerprint fixado) e
-  apaga a chave temporária.
+- O `setup.ps1` (Windows) ou `setup.sh` (Linux) grava essa chave em um
+  arquivo temporário restrito e, no modo P2P, baixa antes o `iroh-ssh` (com
+  SHA-256 conferido). Em seguida usa a chave para encaminhar o HTTPS de
+  inscrição (pelo túnel P2P ou direto), envia a chave pública da máquina e o
+  nome do computador ao servidor (validando o certificado por fingerprint
+  fixado) e apaga a chave temporária.
 - O servidor cria o usuário restrito, escolhe a próxima porta livre e devolve
-  usuário e porta. O cliente grava a configuração e conecta pelo mesmo
-  Endpoint Iroh, agora com a chave SSH exclusiva da máquina.
+  usuário e porta. O cliente grava a configuração e conecta (via Iroh no modo
+  P2P, ou direto ao `sshd` no modo HTTPS direto), agora com a chave SSH
+  exclusiva da máquina.
 - Nada precisa ser copiado nem executado no servidor por máquina.
 
 ## Estrutura
@@ -109,7 +111,7 @@ remote-proxy-tool/
 │   ├── tunnel.sh            <- daemon do túnel no Linux (bash + OpenSSH)
 │   └── socks5.py            <- SOCKS5 local em Python 3 (stdlib)
 ├── server/
-│   ├── remote-proxy.sh      <- script único: setup / invite / add / list / remove
+│   ├── remote-proxy.sh      <- script único: setup / invite / windows / linux / add / list / remove
 │   ├── sshd_tunnel.conf     <- referência do trecho de config do sshd
 │   ├── provision_host.sh    <- wrapper legado para "remote-proxy add"
 │   ├── list_hosts.sh        <- wrapper legado para "remote-proxy list"
@@ -246,14 +248,15 @@ cole e execute essa linha. O script:
 
 1. verifica o OpenSSH Client (tenta instalar o recurso do Windows se faltar);
 2. baixa/instala o `tunnel.ps1` em `%USERPROFILE%\.tunnel-tool\`;
-3. baixa o `iroh-ssh.exe` v0.2.12 para `%USERPROFILE%\.tunnel-tool\` e
-   confere o SHA-256 fixado no script;
+3. quando o convite é P2P, baixa o `iroh-ssh.exe` v0.2.12 para
+   `%USERPROFILE%\.tunnel-tool\` e confere o SHA-256 fixado no script;
 4. gera uma chave `ed25519` exclusiva em `%USERPROFILE%\.ssh\tunnel_key`
    (se ainda não existir);
 5. usa a chave restrita de inscrição do convite para abrir um túnel local
-   via Iroh até o HTTPS de inscrição do servidor, envia a chave pública da
-   máquina e o nome do computador (validando o certificado por fingerprint
-   fixado) e apaga a chave temporária;
+   (via Iroh no modo P2P, ou direto no modo HTTPS direto) até o HTTPS de
+   inscrição do servidor, envia a chave pública da máquina e o nome do
+   computador (validando o certificado por fingerprint fixado) e apaga a
+   chave temporária;
 6. o servidor cria o usuário `tun_<hostname>` e escolhe a próxima porta
    livre (`10001`, `10002`, ...);
 7. grava `config.json` (incluindo `IrohEndpointId` e `IrohExePath`), cria o
@@ -383,9 +386,10 @@ Na máquina Linux, cole e execute essa linha no terminal. O script:
 4. gera uma chave `ed25519` exclusiva em `~/.ssh/tunnel_key` (modo 600; se
    ainda não existir);
 5. usa a chave restrita de inscrição do convite para abrir um túnel local
-   via Iroh até o HTTPS de inscrição do servidor, envia a chave pública da
-   máquina e o nome do computador (validando o certificado por fingerprint
-   fixado) e apaga a chave temporária;
+   (via Iroh no modo P2P, ou direto no modo HTTPS direto) até o HTTPS de
+   inscrição do servidor, envia a chave pública da máquina e o nome do
+   computador (validando o certificado por fingerprint fixado) e apaga a
+   chave temporária;
 6. o servidor cria o usuário `tun_<hostname>` e escolhe a próxima porta
    livre (`10001`, `10002`, ...);
 7. grava `~/.tunnel-tool/config.env` (incluindo `IROH_ENDPOINT_ID` e
@@ -464,6 +468,9 @@ Para parar e remover o autostart (mantendo arquivos e chave):
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/linux/setup.sh | bash -s -- --uninstall
 ```
+
+Se a instalação usou `--install-dir` ou `--key-path` alternativos, informe os
+mesmos caminhos no `--uninstall`.
 
 Arquivos no Linux:
 
@@ -623,8 +630,8 @@ o setup usa o convite **v1** (HTTPS direto):
 - o serviço de inscrição escuta em `0.0.0.0:8443`;
 - o cliente (Windows ou Linux) envia a inscrição diretamente para
   `https://<servidor>:8443/enroll` com token e certificado fixado;
-- o túnel SSH reverso conecta direto no `sshd` do servidor (`host:22`),
-  usando a chave exclusiva da máquina.
+- o túnel SSH reverso conecta direto no `sshd` do servidor
+  (`<host>:<porta SSH>`), usando a chave exclusiva da máquina.
 
 Nesse modo, libere `8443/tcp` e a porta SSH no firewall/NAT.
 

@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 #
-# tunnel.sh - daemon do tunel reverso SSH + SOCKS5 (remote-proxy-tool) no Linux.
+# tunnel.sh - daemon do túnel reverso SSH + SOCKS5 (remote-proxy-tool) no Linux.
 #
-# Le a configuracao de ~/.tunnel-tool/config.env (ou --config) e mantem:
+# Lê a configuração de ~/.tunnel-tool/config.env (ou --config) e mantém:
 #   1. Um proxy SOCKS5 local em 127.0.0.1:<LocalSocksPort> (socks5.py) que
-#      conecta aos destinos usando a internet DESTA maquina (o -D do OpenSSH
-#      nao serve: ele faria o egresso sair pelo servidor SSH).
+#      conecta aos destinos usando a internet DESTA máquina (o -D do OpenSSH
+#      não serve: ele faria o egresso sair pelo servidor SSH).
 #   2. Um processo ssh com -R <RemotePort>:127.0.0.1:<LocalSocksPort>
-#      encaminhando a porta remota no servidor Linux ate esse SOCKS5 local.
+#      encaminhando a porta remota no servidor Linux até esse SOCKS5 local.
 #
-# Reconecta automaticamente se a conexao cair ou se a chave ainda nao
+# Reconecta automaticamente se a conexão cair ou se a chave ainda não
 # estiver autorizada no servidor.
 #
 # Modos:
-#   tunnel.sh                 Inicia/reinicia o tunel (encerra instancia anterior)
-#   tunnel.sh --stop          Encerra o tunel em execucao
-#   tunnel.sh --status        Mostra se o tunel esta ativo
+#   tunnel.sh                 Inicia/reinicia o túnel (encerra instância anterior)
+#   tunnel.sh --stop          Encerra o túnel em execução
+#   tunnel.sh --status        Mostra se o túnel está ativo
 #
 set -uo pipefail
 
@@ -24,7 +24,7 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURC
 SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
 
 # ---------------------------------------------------------------------------
-# Argumentos: pre-scan de --config antes de carregar a configuracao
+# Argumentos: pré-scan de --config antes de carregar a configuração
 # ---------------------------------------------------------------------------
 CONFIG_PATH=""
 QUIET=0
@@ -55,7 +55,7 @@ if [[ -z "$CONFIG_PATH" ]]; then
     CONFIG_PATH="$INSTALL_DIR/config.env"
 fi
 
-# Padroes (sobrescritos pela configuracao e pela linha de comando)
+# Padrões (sobrescritos pela configuração e pela linha de comando)
 SERVER_HOST=""
 SERVER_USER=""
 REMOTE_PORT=0
@@ -70,7 +70,7 @@ IROH_EXE_PATH=""
 if [[ -f "$CONFIG_PATH" ]]; then
     # shellcheck disable=SC1090
     if ! source "$CONFIG_PATH" 2>/dev/null; then
-        printf 'aviso: falha ao ler configuracao (%s)\n' "$CONFIG_PATH" >&2
+        printf 'aviso: falha ao ler configuração (%s)\n' "$CONFIG_PATH" >&2
     fi
 fi
 
@@ -118,14 +118,14 @@ while (( $# > 0 )); do
             exit 0
             ;;
         *)
-            printf 'erro: opcao invalida: %s\n' "$1" >&2
+            printf 'erro: opção inválida: %s\n' "$1" >&2
             exit 2
             ;;
     esac
 done
 
 # ---------------------------------------------------------------------------
-# Arquivos e utilitarios de log/PID
+# Arquivos e utilitários de log/PID
 # ---------------------------------------------------------------------------
 LOG_DIR="$INSTALL_DIR"
 LOG_FILE="$LOG_DIR/tunnel.log"
@@ -216,10 +216,10 @@ stop_one() {
 }
 
 stop_tunnel() {
-    # Encerra primeiro os filhos (ssh e SOCKS5), depois o loop do tunel.
+    # Encerra primeiro os filhos (ssh e SOCKS5), depois o loop do túnel.
     stop_one "$SSH_PID_FILE" "Processo ssh" "ssh"
     stop_one "$SOCKS_PID_FILE" "SOCKS5 local" "socks5.py"
-    stop_one "$PID_FILE" "Loop do tunel" "tunnel.sh"
+    stop_one "$PID_FILE" "Loop do túnel" "tunnel.sh"
 }
 
 # ---------------------------------------------------------------------------
@@ -235,13 +235,13 @@ if [[ "$ACTION" == "status" ]]; then
     ssh_pid="$(get_alive_pid "$SSH_PID_FILE" "ssh" || true)"
     socks_pid="$(get_alive_pid "$SOCKS_PID_FILE" "socks5.py" || true)"
     if [[ -n "$loop_pid" && -n "$ssh_pid" && -n "$socks_pid" ]]; then
-        log "INFO" "Tunel ATIVO (loop PID $loop_pid, ssh PID $ssh_pid, SOCKS5 PID $socks_pid) -> $SERVER_USER@$SERVER_HOST porta remota $REMOTE_PORT"
+        log "INFO" "Túnel ATIVO (loop PID $loop_pid, ssh PID $ssh_pid, SOCKS5 PID $socks_pid) -> $SERVER_USER@$SERVER_HOST porta remota $REMOTE_PORT"
         exit 0
     elif [[ -n "$loop_pid" ]]; then
         log "WARN" "Loop ativo (PID $loop_pid), ssh desconectado; reconectando..."
         exit 0
     else
-        log "WARN" "Tunel parado."
+        log "WARN" "Túnel parado."
         exit 1
     fi
 fi
@@ -257,48 +257,48 @@ if [[ -z "$SERVER_USER" ]]; then
     log "ERROR" "Informe ServerUser no config.env ou na linha de comando."
     exit 1
 fi
-if ! is_uint "$REMOTE_PORT" || (( REMOTE_PORT <= 0 || REMOTE_PORT > 65535 )); then
-    log "ERROR" "Informe RemotePort (porta exclusiva desta maquina no servidor)."
+if ! is_uint "$REMOTE_PORT" || (( REMOTE_PORT < 1024 || REMOTE_PORT > 65535 )); then
+    log "ERROR" "Informe RemotePort entre 1024 e 65535 (porta exclusiva desta máquina no servidor)."
     exit 1
 fi
-if ! is_uint "$LOCAL_SOCKS_PORT" || (( LOCAL_SOCKS_PORT <= 0 || LOCAL_SOCKS_PORT > 65535 )); then
-    log "ERROR" "LocalSocksPort invalida: $LOCAL_SOCKS_PORT"
+if ! is_uint "$LOCAL_SOCKS_PORT" || (( LOCAL_SOCKS_PORT < 1024 || LOCAL_SOCKS_PORT > 65535 )); then
+    log "ERROR" "LocalSocksPort deve estar entre 1024 e 65535: $LOCAL_SOCKS_PORT"
     exit 1
 fi
 if ! is_uint "$SSH_PORT" || (( SSH_PORT <= 0 || SSH_PORT > 65535 )); then
-    log "ERROR" "SshPort invalida: $SSH_PORT"
+    log "ERROR" "SshPort inválida: $SSH_PORT"
     exit 1
 fi
 if ! is_uint "$MAX_RETRIES"; then MAX_RETRIES=0; fi
 if ! is_uint "$RETRY_DELAY_SECONDS" || (( RETRY_DELAY_SECONDS <= 0 )); then RETRY_DELAY_SECONDS=10; fi
 if [[ -z "$KEY_PATH" || ! -f "$KEY_PATH" ]]; then
-    log "ERROR" "Chave privada nao encontrada em: ${KEY_PATH:-<vazio>}"
+    log "ERROR" "Chave privada não encontrada em: ${KEY_PATH:-<vazio>}"
     exit 1
 fi
 
 SSH_EXE="$(command -v ssh 2>/dev/null || true)"
 if [[ -z "$SSH_EXE" ]]; then
-    log "ERROR" "ssh nao encontrado. Instale o OpenSSH Client e rode o setup.sh novamente."
+    log "ERROR" "ssh não encontrado. Instale o OpenSSH Client e rode o setup.sh novamente."
     exit 1
 fi
 PYTHON_EXE="$(command -v python3 2>/dev/null || true)"
 if [[ -z "$PYTHON_EXE" ]]; then
-    log "ERROR" "python3 nao encontrado. Instale o Python 3 e rode o setup.sh novamente."
+    log "ERROR" "python3 não encontrado. Instale o Python 3 e rode o setup.sh novamente."
     exit 1
 fi
 if [[ ! -f "$SOCKS_SCRIPT" ]]; then
-    log "ERROR" "socks5.py nao encontrado em $SOCKS_SCRIPT. Rode o setup.sh novamente."
+    log "ERROR" "socks5.py não encontrado em $SOCKS_SCRIPT. Rode o setup.sh novamente."
     exit 1
 fi
 
 # Transporte P2P via Iroh (quando configurado pelo convite): o ssh local usa
-# "iroh-ssh proxy <EndpointId>" como ProxyCommand, entao nao e necessario IP
-# publico nem porta SSH acessivel no servidor.
+# "iroh-ssh proxy <EndpointId>" como ProxyCommand, então não é necessário IP
+# público nem porta SSH acessível no servidor.
 IROH_PROXY_COMMAND=""
 if [[ -n "$IROH_ENDPOINT_ID" ]]; then
     IROH_ENDPOINT_ID="$(printf '%s' "$IROH_ENDPOINT_ID" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
     if ! [[ "$IROH_ENDPOINT_ID" =~ ^[0-9a-f]{64}$ ]]; then
-        log "ERROR" "IrohEndpointId invalido no config.env."
+        log "ERROR" "IrohEndpointId inválido no config.env."
         exit 1
     fi
     if [[ -z "$IROH_EXE_PATH" ]]; then
@@ -309,7 +309,7 @@ if [[ -n "$IROH_ENDPOINT_ID" ]]; then
         fi
     fi
     if [[ -z "$IROH_EXE_PATH" || ! -x "$IROH_EXE_PATH" ]]; then
-        log "ERROR" "iroh-ssh nao encontrado em ${IROH_EXE_PATH:-$INSTALL_DIR/iroh-ssh}. Rode o setup novamente com o convite."
+        log "ERROR" "iroh-ssh não encontrado em ${IROH_EXE_PATH:-$INSTALL_DIR/iroh-ssh}. Rode o setup novamente com o convite."
         exit 1
     fi
     IROH_PROXY_COMMAND="\"$IROH_EXE_PATH\" proxy $IROH_ENDPOINT_ID"
@@ -319,7 +319,7 @@ chmod 600 "$KEY_PATH" 2>/dev/null || true
 mkdir -p "$LOG_DIR" 2>/dev/null || true
 rotate_logs
 
-# Encerra instancia anterior (se houver) antes de assumir os PID files.
+# Encerra instância anterior (se houver) antes de assumir os PID files.
 stop_tunnel
 
 # ---------------------------------------------------------------------------
@@ -353,7 +353,7 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
-# Saida limpa em TERM (systemd stop / tunnel.sh --stop) para nao reiniciar.
+# Saída limpa em TERM (systemd stop / tunnel.sh --stop) para não reiniciar.
 trap 'exit 0' TERM
 trap 'exit 130' INT
 
@@ -371,15 +371,15 @@ wait_local_ready() {
     return 1
 }
 
-# Sobe o SOCKS5 local desta maquina; o ssh apenas encaminha a porta remota ate ele.
+# Sobe o SOCKS5 local desta máquina; o ssh apenas encaminha a porta remota até ele.
 "$PYTHON_EXE" "$SOCKS_SCRIPT" --bind 127.0.0.1 --port "$LOCAL_SOCKS_PORT" >> "$SOCKS_LOG" 2>&1 &
 SOCKS_CHILD_PID=$!
 printf '%s\n' "$SOCKS_CHILD_PID" > "$SOCKS_PID_FILE"
 if ! wait_local_ready "$LOCAL_SOCKS_PORT" "$SOCKS_CHILD_PID" 60; then
-    log "ERROR" "Falha ao iniciar o proxy SOCKS5 local em 127.0.0.1:$LOCAL_SOCKS_PORT. Verifique se a porta ja esta em uso (veja $SOCKS_LOG)."
+    log "ERROR" "Falha ao iniciar o proxy SOCKS5 local em 127.0.0.1:$LOCAL_SOCKS_PORT. Verifique se a porta já está em uso (veja $SOCKS_LOG)."
     exit 1
 fi
-log "INFO" "Proxy SOCKS5 local ativo em 127.0.0.1:$LOCAL_SOCKS_PORT (egresso por esta maquina)."
+log "INFO" "Proxy SOCKS5 local ativo em 127.0.0.1:$LOCAL_SOCKS_PORT (egresso por esta máquina)."
 
 printf '%s\n' "$$" > "$PID_FILE"
 
@@ -412,7 +412,7 @@ rc=0
 while true; do
     attempt=$((attempt + 1))
     if (( MAX_RETRIES > 0 && attempt > MAX_RETRIES )); then
-        log "ERROR" "Numero maximo de tentativas ($MAX_RETRIES) atingido. Encerrando."
+        log "ERROR" "Número máximo de tentativas ($MAX_RETRIES) atingido. Encerrando."
         rc=1
         break
     fi
@@ -426,9 +426,9 @@ while true; do
     SSH_CHILD_PID=""
     rm -f "$SSH_PID_FILE" 2>/dev/null || true
 
-    log "WARN" "Conexao encerrada (codigo de saida: $rc)."
+    log "WARN" "Conexão encerrada (código de saída: $rc)."
     if (( MAX_RETRIES > 0 && attempt >= MAX_RETRIES )); then
-        log "ERROR" "Numero maximo de tentativas ($MAX_RETRIES) atingido. Encerrando."
+        log "ERROR" "Número máximo de tentativas ($MAX_RETRIES) atingido. Encerrando."
         rc=1
         break
     fi

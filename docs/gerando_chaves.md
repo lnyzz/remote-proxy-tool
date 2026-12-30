@@ -21,8 +21,9 @@ No servidor, gere o convite:
 remote-proxy invite
 ```
 
-Na máquina escolhida, execute a linha mostrada (contém o token, o Endpoint
-ID do Iroh e a chave de inscrição restrita) — no Windows PowerShell:
+Na máquina escolhida, execute a linha mostrada (contém o token e a chave de
+inscrição restrita; no modo P2P, também o Endpoint ID do Iroh) — no Windows
+PowerShell:
 
 ```powershell
 $env:REMOTE_PROXY_INVITE='...'; iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
@@ -41,13 +42,14 @@ O setup do cliente gera automaticamente, se ainda não existir:
 - no Linux: `~/.ssh/tunnel_key` (privada, modo 600) e
   `~/.ssh/tunnel_key.pub` (pública).
 
-Para se registrar, o setup baixa o `iroh-ssh` (`iroh-ssh.exe` no Windows;
-`iroh-ssh` no Linux, x86_64/aarch64) com checksum SHA-256 verificado, grava
-a chave de inscrição do convite em um arquivo temporário restrito (ACL no
-Windows, modo 600 no Linux), abre um encaminhamento SSH local via P2P
-(`iroh-ssh proxy <EndpointId>`) até `127.0.0.1:8443` do servidor, envia a
-chave pública da máquina pelo HTTPS com certificado fixado e **apaga a
-chave temporária**. A chave privada `tunnel_key` nunca sai da máquina.
+Para se registrar, o setup grava a chave de inscrição do convite em um
+arquivo temporário restrito (ACL no Windows, modo 600 no Linux), abre um
+encaminhamento SSH local até `127.0.0.1:8443` do servidor, envia a chave
+pública da máquina pelo HTTPS com certificado fixado e **apaga a chave
+temporária**. Quando o convite é P2P, o setup antes baixa o `iroh-ssh`
+(`iroh-ssh.exe` no Windows; `iroh-ssh` no Linux, x86_64/aarch64) com
+checksum SHA-256 verificado e usa `iroh-ssh proxy <EndpointId>` como
+transporte. A chave privada `tunnel_key` nunca sai da máquina.
 
 ## Opção 2 — Manual pelo setup (sem convite)
 
@@ -64,13 +66,17 @@ curl -fsSL https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/linux/
 ```
 
 O modo manual usa SSH direto (sem Iroh): a máquina hospedeira precisa
-alcançar o `sshd` do servidor. Ou gere a chave manualmente:
+alcançar o `sshd` do servidor. Ou gere a chave manualmente.
+
+No Windows:
 
 ```powershell
-# Windows
 ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\tunnel_key" -C "tunnel-notebook-casa"
+```
 
-# Linux
+No Linux:
+
+```bash
 ssh-keygen -t ed25519 -f ~/.ssh/tunnel_key -C "tunnel-notebook-casa"
 ```
 
