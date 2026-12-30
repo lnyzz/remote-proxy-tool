@@ -4,10 +4,10 @@
 #
 # Ferramenta tudo-em-um do lado servidor:
 #   - configura o sshd (snippet restrito, valida, recarrega/inicia, firewall)
-#   - provisiona/remove/lista máquinas Windows com usuário SSH exclusivo
+#   - provisiona/remove/lista máquinas hospedeiras (Windows e Linux) com usuário SSH exclusivo
 #
 # Uso:
-#   ./remote-proxy.sh                     # comando do Windows, uso do proxy e maquinas
+#   ./remote-proxy.sh                     # comandos de Windows/Linux, uso do proxy e maquinas
 #   ./remote-proxy.sh setup
 #   ./remote-proxy.sh add <hostname> [porta|auto|-] [arquivo.pub|-]
 #   ./remote-proxy.sh list
@@ -1219,8 +1219,11 @@ print(base64.urlsafe_b64encode(raw).decode("ascii").rstrip("="))
 PY
 }
 
-print_invite_block() {
+invite_parts() {
     local host_override="${1:-}" port token fp ssh_port host iroh_id invite mode note
+    INVITE_VALUE=""
+    INVITE_MODE_LABEL=""
+    INVITE_NOTE=""
     [[ -s "$ENROLL_ENV" ]] || return 0
     port="$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)"
     token="$(get_env_value "$ENROLL_ENV" ENROLL_TOKEN || true)"
@@ -1238,16 +1241,37 @@ print_invite_block() {
         [[ -n "$host" ]] || return 0
         invite="$(build_invite_string "$host" "$port" "$token" "$fp" "${ssh_port:-22}" "")"
         mode="HTTPS direto"
-        note="O serviço precisa estar acessível em https://$host:$port a partir do Windows."
+        note="O serviço precisa estar acessível em https://$host:$port a partir da máquina hospedeira."
     fi
+    INVITE_VALUE="$invite"
+    INVITE_MODE_LABEL="$mode"
+    INVITE_NOTE="$note"
+}
 
-    header "Windows ($mode)"
-    say "  Execute no PowerShell da máquina, uma vez:"
-    say ""
+print_windows_line() {
     printf '  %s$env:REMOTE_PROXY_INVITE='\''%s'\''; iex (irm %s/windows/setup.ps1)%s\n' \
-        "$C_CMD" "$invite" "$REPO_RAW_BASE" "$C_RESET"
+        "$C_CMD" "$INVITE_VALUE" "$REPO_RAW_BASE" "$C_RESET"
+}
+
+print_linux_line() {
+    printf '  %scurl -fsSL %s/linux/setup.sh | REMOTE_PROXY_INVITE='\''%s'\'' bash%s\n' \
+        "$C_CMD" "$REPO_RAW_BASE" "$INVITE_VALUE" "$C_RESET"
+}
+
+print_invite_block() {
+    invite_parts "${1:-}" || return $?
+    [[ -n "$INVITE_VALUE" ]] || return 0
+
+    header "Windows e Linux ($INVITE_MODE_LABEL)"
+    say "  Execute uma vez, na máquina escolhida como proxy:"
     say ""
-    say "  $note"
+    say "  Windows (PowerShell):"
+    print_windows_line
+    say ""
+    say "  Linux (bash):"
+    print_linux_line
+    say ""
+    say "  $INVITE_NOTE"
 }
 
 # Porta de exemplo para a secao "Proxy": primeira maquina online, senao a primeira cadastrada.
@@ -1276,12 +1300,12 @@ print_proxy_block() {
     p="$(example_proxy_port)"
     header "Proxy"
     say "  Cada máquina conectada abre um SOCKS5 neste servidor (127.0.0.1:<porta>)."
-    say "  O tráfego sai pela internet da máquina Windows. Portas: remote-proxy list"
+    say "  O tráfego sai pela internet da máquina hospedeira (Windows ou Linux). Portas: remote-proxy list"
     say ""
     say "  curl --socks5-hostname 127.0.0.1:$p https://ifconfig.me"
     say "  export ALL_PROXY=socks5h://127.0.0.1:$p"
     say ""
-    say "  Use socks5h (e --socks5-hostname) para resolver DNS pela máquina Windows."
+    say "  Use socks5h (e --socks5-hostname) para resolver DNS pela máquina hospedeira."
 }
 
 print_commands_block() {
@@ -1314,7 +1338,7 @@ print_machines_block() {
     shopt -u nullglob
     header "Máquinas"
     if (( n == 0 )); then
-        say "  Nenhuma ainda. Rode o comando do Windows acima."
+        say "  Nenhuma ainda. Rode um dos comandos acima (Windows ou Linux)."
     else
         if (( n == 1 )); then say "  1 máquina cadastrada, $on online."; else say "  $n máquinas cadastradas, $on online."; fi
     fi
@@ -1322,7 +1346,7 @@ print_machines_block() {
 
 
 print_windows_command_only() {
-    local port token fp ssh_port host iroh_id invite
+    local port token fp ssh_port host iroh_id
     [[ -s "$ENROLL_ENV" ]] || die "O servidor ainda não foi configurado." "remote-proxy setup"
 
     port="$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)"
@@ -1334,21 +1358,55 @@ print_windows_command_only() {
 
     [[ -n "$port" && -n "$token" && -n "$fp" ]] || die "Configuração de inscrição incompleta." "remote-proxy setup"
 
-    if [[ -n "$iroh_id" && -s "$ENROLL_SSH_KEY" ]]; then
-        invite="$(build_invite_string "" "$port" "$token" "$fp" "${ssh_port:-22}" "$iroh_id")"
-    else
+    if [[ -z "$iroh_id" || ! -s "$ENROLL_SSH_KEY" ]]; then
         [[ -n "$host" ]] || die "Host de inscrição não configurado." "remote-proxy setup"
-        invite="$(build_invite_string "$host" "$port" "$token" "$fp" "${ssh_port:-22}" "")"
     fi
+    invite_parts
+    [[ -n "$INVITE_VALUE" ]] || die "Host de inscrição não configurado." "remote-proxy setup"
 
-    # Reutiliza exatamente o mesmo bloco exibido pelo setup, sem repetir
-    # o resumo do servidor nem expor novamente o Endpoint ID.
-    print_invite_block
+    header "Windows ($INVITE_MODE_LABEL)"
+    say "  Execute no PowerShell da máquina, uma vez:"
+    say ""
+    print_windows_line
+    say ""
+    say "  $INVITE_NOTE"
+}
+
+print_linux_command_only() {
+    local port token fp ssh_port host iroh_id
+    [[ -s "$ENROLL_ENV" ]] || die "O servidor ainda não foi configurado." "remote-proxy setup"
+
+    port="$(get_env_value "$ENROLL_ENV" ENROLL_PORT || true)"
+    token="$(get_env_value "$ENROLL_ENV" ENROLL_TOKEN || true)"
+    fp="$(get_env_value "$ENROLL_ENV" ENROLL_FINGERPRINT || true)"
+    ssh_port="$(get_env_value "$ENROLL_ENV" ENROLL_SSH_PORT || true)"
+    host="$(get_env_value "$ENROLL_ENV" ENROLL_HOST || true)"
+    iroh_id="$(get_env_value "$ENROLL_ENV" ENROLL_IROH_ID || true)"
+
+    [[ -n "$port" && -n "$token" && -n "$fp" ]] || die "Configuração de inscrição incompleta." "remote-proxy setup"
+
+    if [[ -z "$iroh_id" || ! -s "$ENROLL_SSH_KEY" ]]; then
+        [[ -n "$host" ]] || die "Host de inscrição não configurado." "remote-proxy setup"
+    fi
+    invite_parts
+    [[ -n "$INVITE_VALUE" ]] || die "Host de inscrição não configurado." "remote-proxy setup"
+
+    header "Linux ($INVITE_MODE_LABEL)"
+    say "  Execute no terminal da máquina, uma vez:"
+    say ""
+    print_linux_line
+    say ""
+    say "  $INVITE_NOTE"
 }
 
 cmd_windows() {
     require_root
     print_windows_command_only
+}
+
+cmd_linux() {
+    require_root
+    print_linux_command_only
 }
 
 cmd_overview() {
@@ -1621,7 +1679,7 @@ read_pubkey() {
     elif [[ "$arg" == "-" || ! -t 0 ]]; then
         content="$(tr -d '\r' | head -n 1)"
     else
-        printf 'Cole a chave pública da máquina Windows (linha ssh-ed25519 ...):\n> ' >&2
+        printf 'Cole a chave pública da máquina hospedeira (linha ssh-ed25519 ...):\n> ' >&2
         IFS= read -r content || true
     fi
 
@@ -1891,14 +1949,15 @@ usage() {
     cat <<EOF
 Uso: remote-proxy [comando] [args]
 
-Sem argumentos: mostra o comando do Windows, como usar o proxy e as máquinas.
+Sem argumentos: mostra os comandos (Windows e Linux), como usar o proxy e as máquinas.
 
 Comandos:
   setup                                      Configura o servidor (sshd, firewall, CLI, Iroh P2P, inscrição HTTPS)
   windows                                    Mostra só o comando PowerShell para conectar uma máquina Windows
+  linux                                      Mostra só o comando bash para conectar uma máquina Linux
   invite [--rotate] [--keep h1,h2 | --revoke h3] [--max-hosts N] [host]
                                              Mostra/rotaciona o convite e gerencia máquinas mantidas/revogadas
-  add <hostname> [porta|auto] [pubkey|-]     Provisiona uma máquina Windows manualmente (fallback sem inscrição)
+  add <hostname> [porta|auto] [pubkey|-]     Provisiona uma máquina (Windows ou Linux) manualmente (fallback sem inscrição)
   list                                       Lista máquinas e status online/offline
   remove <hostname|usuário>                  Remove uma máquina provisionada
 
@@ -1924,6 +1983,7 @@ main() {
         setup|install) cmd_setup "$@" ;;
         overview|status) cmd_overview "$@" ;;
         windows|powershell|ps) cmd_windows "$@" ;;
+        linux|bash|sh) cmd_linux "$@" ;;
         invite|convite|enroll-invite) cmd_invite "$@" ;;
         add|provision|provision_host) cmd_add "$@" ;;
         list|ls) cmd_list "$@" ;;

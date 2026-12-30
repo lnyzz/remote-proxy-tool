@@ -1,15 +1,16 @@
 # remote-proxy-tool
 
-Ferramenta pessoal para usar suas próprias máquinas Windows como proxies
-SOCKS5 acessíveis a partir do seu servidor Linux, via túnel SSH reverso.
-O tráfego do proxy **sai pela conexão de internet da máquina Windows**.
+Ferramenta pessoal para usar suas próprias máquinas Windows ou Linux como
+proxies SOCKS5 acessíveis a partir do seu servidor Linux, via túnel SSH
+reverso. O tráfego do proxy **sai pela conexão de internet da máquina
+hospedeira (Windows ou Linux)**.
 
 Funciona **sem IP público e sem port forwarding no servidor**: a conexão
 usa a rede P2P do [Iroh](https://www.iroh.computer/) (via
 [`iroh-ssh`](https://github.com/rustonbsd/iroh-ssh)), sem cadastro, login
-ou conta em serviço de terceiros. O servidor e o Windows só precisam de
-saída para a internet (UDP/QUIC). A rede Iroh usa relays públicos para
-atravessar NAT quando não há conexão direta.
+ou conta em serviço de terceiros. O servidor e a máquina hospedeira só
+precisam de saída para a internet (UDP/QUIC). A rede Iroh usa relays
+públicos para atravessar NAT quando não há conexão direta.
 
 > Uso exclusivamente pessoal, nas suas próprias máquinas e redes.
 > Cada máquina usa uma chave SSH própria e só pode abrir a porta remota
@@ -24,16 +25,21 @@ atravessar NAT quando não há conexão direta.
    bash /tmp/remote-proxy.sh setup
    ```
 
-2. **Windows**: no PowerShell, execute a linha que o servidor mostrou
-   (`$env:REMOTE_PROXY_INVITE='...'; iex (irm ...)`). Para vê-la de novo,
-   rode `remote-proxy` no servidor.
+2. **Hospedeiro (Windows ou Linux)**: na máquina escolhida como proxy,
+   execute a linha correspondente que o servidor mostrou:
+   - Windows (PowerShell):
+     `$env:REMOTE_PROXY_INVITE='...'; iex (irm .../windows/setup.ps1)`
+   - Linux (bash):
+     `curl -fsSL .../linux/setup.sh | REMOTE_PROXY_INVITE='...' bash`
+
+   Para ver as linhas de novo, rode `remote-proxy` no servidor.
 3. **Usar o proxy**, no servidor:
 
    ```bash
    curl --socks5-hostname 127.0.0.1:10001 https://ifconfig.me
    ```
 
-   Deve retornar o IP público da máquina Windows.
+   Deve retornar o IP público da máquina hospedeira.
 
 ## Como funciona
 
@@ -42,18 +48,24 @@ atravessar NAT quando não há conexão direta.
                         |
                         | túnel SSH reverso (-R)
                         v
-             [Windows: SOCKS5 local 127.0.0.1:1080] --> internet da máquina Windows
+    [Hospedeiro Windows/Linux: SOCKS5 local 127.0.0.1:1080]
+                        |
+                        +--> internet da máquina hospedeira
                         ^
                         | P2P via Iroh (ProxyCommand "iroh-ssh proxy <EndpointId>")
                         v
                   sshd local no servidor Linux
 ```
 
-1. No Windows, o `tunnel.ps1` sobe um **proxy SOCKS5 local** em
-   `127.0.0.1:1080` (implementado em C#/.NET embutido no próprio script,
-   sem dependências extras) e abre **um único processo `ssh.exe`** com:
-   - `ProxyCommand` apontando para `iroh-ssh.exe proxy <EndpointId>`, que
-     conecta o `ssh.exe` ao `sshd` local do servidor pela rede P2P Iroh;
+1. Na máquina hospedeira, o cliente sobe um **proxy SOCKS5 local** em
+   `127.0.0.1:1080` e abre **um único processo `ssh`** com:
+   - no Windows, `tunnel.ps1` implementa o SOCKS5 em C#/.NET embutido no
+     próprio script (sem dependências extras) e usa `ssh.exe`;
+   - no Linux, `tunnel.sh` inicia `socks5.py` (Python 3, só biblioteca
+     padrão) e usa o `ssh` do OpenSSH Client;
+   - `ProxyCommand` apontando para `iroh-ssh proxy <EndpointId>` (quando o
+     convite é P2P), que conecta o `ssh` ao `sshd` local do servidor pela
+     rede P2P Iroh;
    - `-R <porta_remota>:127.0.0.1:1080` (encaminha a porta remota até o
      SOCKS5 local).
 2. No servidor, cada máquina tem um usuário SSH **restrito** (sem shell,
@@ -63,8 +75,8 @@ atravessar NAT quando não há conexão direta.
    `socks5h://127.0.0.1:<porta_daquela_maquina>` no servidor.
 
 > O `-D` do OpenSSH **não** é usado porque ele faz o tráfego sair pelo
-> servidor SSH, não pelo Windows. O SOCKS5 local embutido garante que o
-> egresso seja pela internet do Windows.
+> servidor SSH, não pela máquina hospedeira. O SOCKS5 local garante que o
+> egresso seja pela internet da máquina hospedeira.
 
 ### Auto-registro
 
@@ -75,12 +87,13 @@ atravessar NAT quando não há conexão direta.
 - O convite contém o Endpoint ID, um token e uma **chave SSH de inscrição
   restrita** (`rpenroll`). Essa chave só pode abrir um encaminhamento local
   para a porta de inscrição; não dá shell nem acesso a mais nada.
-- O `setup.ps1` no Windows baixa o `iroh-ssh` (com SHA-256 conferido), usa
-  essa chave temporariamente para encaminhar o HTTPS de inscrição pelo túnel
-  P2P, envia a chave pública da máquina e o nome do computador ao servidor
-  (validando o certificado por fingerprint fixado) e apaga a chave temporária.
+- O `setup.ps1` (Windows) ou `setup.sh` (Linux) baixa o `iroh-ssh` (com
+  SHA-256 conferido), usa essa chave temporariamente para encaminhar o HTTPS
+  de inscrição pelo túnel P2P, envia a chave pública da máquina e o nome do
+  computador ao servidor (validando o certificado por fingerprint fixado) e
+  apaga a chave temporária.
 - O servidor cria o usuário restrito, escolhe a próxima porta livre e devolve
-  usuário e porta. O Windows grava a configuração e conecta pelo mesmo
+  usuário e porta. O cliente grava a configuração e conecta pelo mesmo
   Endpoint Iroh, agora com a chave SSH exclusiva da máquina.
 - Nada precisa ser copiado nem executado no servidor por máquina.
 
@@ -89,8 +102,12 @@ atravessar NAT quando não há conexão direta.
 ```
 remote-proxy-tool/
 ├── windows/
-│   ├── setup.ps1            <- setup do cliente (rodar via iex)
-│   └── tunnel.ps1           <- daemon do túnel + SOCKS5 local
+│   ├── setup.ps1            <- setup do cliente Windows (rodar via iex)
+│   └── tunnel.ps1           <- daemon do túnel + SOCKS5 local (C#/.NET)
+├── linux/
+│   ├── setup.sh             <- setup do cliente Linux (curl | bash)
+│   ├── tunnel.sh            <- daemon do túnel no Linux (bash + OpenSSH)
+│   └── socks5.py            <- SOCKS5 local em Python 3 (stdlib)
 ├── server/
 │   ├── remote-proxy.sh      <- script único: setup / invite / add / list / remove
 │   ├── sshd_tunnel.conf     <- referência do trecho de config do sshd
@@ -164,21 +181,25 @@ Arquivos criados no servidor:
 Rodar `remote-proxy` sozinho (ou `remote-proxy status`) mostra, nesta ordem:
 
 ```
-Windows (P2P via Iroh)
-  Execute no PowerShell da máquina, uma vez:
+Windows e Linux (P2P via Iroh)
+  Execute uma vez, na máquina escolhida como proxy:
 
+  Windows (PowerShell):
   $env:REMOTE_PROXY_INVITE='eyJ2Ijoy...'; iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
+
+  Linux (bash):
+  curl -fsSL https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/linux/setup.sh | REMOTE_PROXY_INVITE='eyJ2Ijoy...' bash
 
   Não precisa de IP público nem de port forwarding.
 
 Proxy
   Cada máquina conectada abre um SOCKS5 neste servidor (127.0.0.1:<porta>).
-  O tráfego sai pela internet da máquina Windows. Portas: remote-proxy list
+  O tráfego sai pela internet da máquina hospedeira (Windows ou Linux). Portas: remote-proxy list
 
   curl --socks5-hostname 127.0.0.1:10001 https://ifconfig.me
   export ALL_PROXY=socks5h://127.0.0.1:10001
 
-  Use socks5h (e --socks5-hostname) para resolver DNS pela máquina Windows.
+  Use socks5h (e --socks5-hostname) para resolver DNS pela máquina hospedeira.
 
 Máquinas
   2 máquinas cadastradas, 1 online.
@@ -192,27 +213,29 @@ Comandos
 
 Os exemplos da seção `Proxy` usam a porta da primeira máquina online (ou da
 primeira cadastrada; sem máquinas, aparece `<porta>`). Para ver só o comando
-do Windows, use `remote-proxy windows`.
+do Windows, use `remote-proxy windows`; para ver só o do Linux, use
+`remote-proxy linux`.
 
 ### Saída do terminal
 
 A saída é minimalista: texto simples em seções, sem símbolos decorativos.
-A única cor é a do comando PowerShell que você deve copiar (no servidor, o
-convite; no Windows, os comandos `-Status` e `-Stop`). As cores são
-desativadas quando a saída é redirecionada ou quando `NO_COLOR` está
-definido.
+A única cor é a dos comandos que você deve copiar (no servidor, o convite;
+no Windows, os comandos `-Status` e `-Stop`; no Linux, os comandos
+destacados pelo `setup.sh`). As cores são desativadas quando a saída é
+redirecionada ou quando `NO_COLOR` está definido.
 
 - Erros aparecem como `erro: ...`, avisos como `aviso: ...`, e a correção
   sugerida como `dica: ...`.
 - Para ver detalhes extras durante um diagnóstico, defina
-  `REMOTE_PROXY_VERBOSE=1` antes do comando (vale para servidor e Windows).
+  `REMOTE_PROXY_VERBOSE=1` antes do comando (vale para servidor, Windows e
+  Linux).
 
 ## Cliente Windows
 
 ### Automático, uma linha (recomendado)
 
 No servidor, rode `remote-proxy` (ou `remote-proxy windows`) para obter a
-linha do convite:
+linha do convite para Windows:
 
 ```powershell
 $env:REMOTE_PROXY_INVITE='eyJ2IjoyLCJpIjoi...'; iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
@@ -327,6 +350,150 @@ Arquivos no Windows:
 No modo convite, host, porta SSH, usuário e porta remota vêm do servidor;
 use `-LocalSocksPort` se a porta `1080` já estiver em uso no Windows.
 
+## Cliente Linux
+
+O cliente Linux tem paridade com o cliente Windows: auto-registro por
+convite (P2P via Iroh ou HTTPS direto), modo manual, túnel SSH reverso com
+SOCKS5 local, reconexão automática, autostart e gerenciamento por linha de
+comando. Rode como **usuário normal** (não precisa de `root`); a instalação
+fica em `~/.tunnel-tool`.
+
+Pré-requisitos: `bash`, OpenSSH Client (`ssh` e `ssh-keygen`) e `python3`
+(para o SOCKS5 local e a validação TLS/JSON). O download usa `curl`, `wget`
+ou o próprio Python 3. O `iroh-ssh` Linux tem binários oficiais para
+`x86_64` e `aarch64` (com SHA-256 fixado no `setup.sh`); em outras
+arquiteturas, use o modo manual ou o modo direto HTTPS.
+
+### Automático, uma linha (recomendado)
+
+No servidor, rode `remote-proxy` (ou `remote-proxy linux`) para obter a
+linha do convite:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/linux/setup.sh | REMOTE_PROXY_INVITE='eyJ2IjoyLCJpIjoi...' bash
+```
+
+Na máquina Linux, cole e execute essa linha no terminal. O script:
+
+1. verifica `ssh`, `ssh-keygen` e `python3` (mostra o comando de instalação
+   adequado ao gerenciador de pacotes se faltar algum);
+2. baixa/instala o `tunnel.sh` e o `socks5.py` em `~/.tunnel-tool/`;
+3. baixa o `iroh-ssh` v0.2.12 para `~/.tunnel-tool/iroh-ssh` e confere o
+   SHA-256 fixado no script (quando o convite é P2P);
+4. gera uma chave `ed25519` exclusiva em `~/.ssh/tunnel_key` (modo 600; se
+   ainda não existir);
+5. usa a chave restrita de inscrição do convite para abrir um túnel local
+   via Iroh até o HTTPS de inscrição do servidor, envia a chave pública da
+   máquina e o nome do computador (validando o certificado por fingerprint
+   fixado) e apaga a chave temporária;
+6. o servidor cria o usuário `tun_<hostname>` e escolhe a próxima porta
+   livre (`10001`, `10002`, ...);
+7. grava `~/.tunnel-tool/config.env` (incluindo `IROH_ENDPOINT_ID` e
+   `IROH_EXE_PATH` quando for P2P), configura o autostart via systemd de
+   usuário (`~/.config/systemd/user/remote-proxy-tool.service`, com
+   `loginctl enable-linger` quando possível) e inicia o túnel em segundo
+   plano com **reconexão automática**;
+8. mostra o resumo: usuário SSH, estado do túnel, SOCKS5 local, porta no
+   servidor, comandos de teste, caminho dos logs e os comandos de status e
+   parada.
+
+Nenhum comando precisa ser executado no servidor por máquina e a máquina
+Linux não precisa de IP público nem de porta de entrada liberada. O convite
+pode ser usado em várias máquinas; máquinas com o mesmo hostname recebem
+sufixo (`_2`, `_3`, ...) e porta própria.
+
+Se o systemd de usuário não estiver disponível (container, WSL sem systemd,
+etc.), o `setup.sh` avisa, não configura autostart e inicia o túnel em
+segundo plano com `setsid`; nesse caso, inicie-o novamente após reiniciar a
+máquina com `~/.tunnel-tool/tunnel.sh`.
+
+### Alternativa manual (sem convite)
+
+Se preferir não usar convite (ou se nem Iroh nem a porta de inscrição
+estiverem disponíveis), rode no Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/linux/setup.sh | bash
+```
+
+O script pergunta host/IP do servidor, usuário SSH (`tun_<hostname>`), porta
+SSH e porta remota exclusiva (ex.: `10001`), gera a chave, inicia o túnel em
+modo de reconexão (SSH direto, sem Iroh) e mostra o comando exato para
+autorizar a máquina. Rode esse comando uma vez no servidor:
+
+```bash
+remote-proxy add <hostname> <porta> '<chave-publica>'
+```
+
+Exemplo:
+
+```bash
+remote-proxy add notebook-casa 10001 'ssh-ed25519 AAAA... tunnel-notebook-casa'
+```
+
+Para o servidor escolher a próxima porta livre, use `auto` (a chave pode vir
+de um arquivo `.pub`, por exemplo `~/.ssh/tunnel_key.pub`):
+
+```bash
+remote-proxy add notebook-casa auto ~/.ssh/tunnel_key.pub
+```
+
+Assim que a chave for cadastrada, o túnel conecta sozinho (o cliente já fica
+reconectando a cada ~10 s). Nesse modo a máquina Linux precisa alcançar o
+`sshd` do servidor (IP público/port forwarding ou VPN).
+
+### Gerenciando o cliente
+
+```bash
+# Status
+~/.tunnel-tool/tunnel.sh --status
+
+# Parar (o autostart continua configurado)
+~/.tunnel-tool/tunnel.sh --stop
+
+# Ver logs
+tail -n 30 ~/.tunnel-tool/tunnel.log
+
+# Serviço systemd de usuário (quando usado)
+systemctl --user status remote-proxy-tool.service
+journalctl --user -u remote-proxy-tool.service
+```
+
+Para parar e remover o autostart (mantendo arquivos e chave):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/linux/setup.sh | bash -s -- --uninstall
+```
+
+Arquivos no Linux:
+
+- configuração: `~/.tunnel-tool/config.env`
+- binário P2P: `~/.tunnel-tool/iroh-ssh`
+- scripts: `~/.tunnel-tool/tunnel.sh` e `~/.tunnel-tool/socks5.py`
+- logs: `~/.tunnel-tool/tunnel.log`, `ssh.log` e `socks.log`
+- autostart: `~/.config/systemd/user/remote-proxy-tool.service` (systemd de
+  usuário; se rodar como root, `/etc/systemd/system/remote-proxy-tool.service`)
+- chave: `~/.ssh/tunnel_key` (privada, modo 600) e `~/.ssh/tunnel_key.pub`
+
+#### Parâmetros do `setup.sh`
+
+| Parâmetro / variável | Descrição |
+|---|---|
+| `--invite` / `REMOTE_PROXY_INVITE` | código do convite (ativa o auto-registro) |
+| `--server-host`, `--server-user`, `--ssh-port`, `--remote-port` | valores do modo manual (também `TUNNEL_SERVER_HOST` e `TUNNEL_SERVER_USER`) |
+| `--local-socks-port` / `TUNNEL_LOCAL_SOCKS_PORT` | porta SOCKS5 local no Linux (padrão `1080`) |
+| `--key-path`, `--install-dir` | caminhos alternativos da chave e da pasta de instalação |
+| `--repo-base` / `REMOTE_PROXY_REPO` | URL base alternativa para baixar os scripts |
+| `--iroh-exe` / `REMOTE_PROXY_IROH_EXE` | usa um `iroh-ssh` local em vez de baixar (avançado/testes) |
+| `--no-startup` | não configura o autostart systemd |
+| `--no-start` | não inicia o túnel ao final (apenas configura/registra) |
+| `--non-interactive` | falha em vez de perguntar valores ausentes |
+| `--uninstall` | para o túnel e remove o autostart |
+| `REMOTE_PROXY_VERBOSE=1` | mostra detalhes adicionais |
+
+No modo convite, host, porta SSH, usuário e porta remota vêm do servidor;
+use `--local-socks-port` se a porta `1080` já estiver em uso no Linux.
+
 ## Usando o proxy
 
 Com o túnel da máquina `winclient` ativo (porta 10001), no servidor:
@@ -336,9 +503,9 @@ curl --socks5-hostname 127.0.0.1:10001 https://ifconfig.me
 export ALL_PROXY=socks5h://127.0.0.1:10001
 ```
 
-Isso retorna o IP público da conexão de internet da máquina Windows. Use
+Isso retorna o IP público da conexão de internet da máquina hospedeira. Use
 `socks5h` (ou `--socks5-hostname`) para que o DNS também seja resolvido pela
-máquina Windows. Em navegadores, configure proxy SOCKS5 `127.0.0.1:10001`
+máquina hospedeira. Em navegadores, configure proxy SOCKS5 `127.0.0.1:10001`
 com DNS remoto. Substitua `10001` pela porta da máquina desejada
 (`remote-proxy list`).
 
@@ -359,7 +526,8 @@ notebook-casa        127.0.0.1:10002    offline   tun_notebookcasa
 | Comando | O que faz |
 |---|---|
 | `remote-proxy` / `status` | visão geral: convite, uso do proxy, máquinas e comandos |
-| `remote-proxy windows` | mostra só o comando PowerShell para uma nova máquina |
+| `remote-proxy windows` | mostra só o comando PowerShell para uma nova máquina Windows |
+| `remote-proxy linux` | mostra só o comando bash para uma nova máquina Linux |
 | `remote-proxy list` | lista máquinas, SOCKS5 e status |
 | `remote-proxy add <hostname> [porta\|auto] [arquivo.pub\|-]` | cadastra uma máquina manualmente |
 | `remote-proxy remove <hostname\|usuario>` | remove uma máquina |
@@ -449,11 +617,11 @@ No modo P2P Iroh o convite usa o Endpoint ID, não o host/IP do servidor.
 ## Modo direto HTTPS (fallback, sem Iroh)
 
 Se o servidor não puder usar Iroh (arquitetura sem binário ou bloqueio de
-UDP/QUIC) e você puder expor a porta `8443/tcp` para o Windows, o setup usa
-o convite **v1** (HTTPS direto):
+UDP/QUIC) e você puder expor a porta `8443/tcp` para a máquina hospedeira,
+o setup usa o convite **v1** (HTTPS direto):
 
 - o serviço de inscrição escuta em `0.0.0.0:8443`;
-- o Windows envia a inscrição diretamente para
+- o cliente (Windows ou Linux) envia a inscrição diretamente para
   `https://<servidor>:8443/enroll` com token e certificado fixado;
 - o túnel SSH reverso conecta direto no `sshd` do servidor (`host:22`),
   usando a chave exclusiva da máquina.
@@ -486,20 +654,23 @@ Se publicar em outro usuário, repositório ou branch, troque:
 - `REPO_RAW_BASE` em `server/remote-proxy.sh` (ou defina
   `REMOTE_PROXY_REPO_BASE` ao rodar o setup);
 - o valor padrão de `$RepoBase` em `windows/setup.ps1` (ou defina
-  `REMOTE_PROXY_REPO`).
+  `REMOTE_PROXY_REPO`);
+- o valor padrão de `REPO_BASE` em `linux/setup.sh` (ou defina
+  `REMOTE_PROXY_REPO` ou passe `--repo-base`).
 
 ## Segurança
 
 - Cada máquina usa uma **chave própria** (`ed25519`); chave reutilizada em
   outra máquina é recusada.
-- O binário `iroh-ssh` do servidor (x86_64/aarch64) e o `iroh-ssh.exe` do
-  Windows têm **SHA-256 fixado** nos scripts; download com checksum
-  divergente é abortado.
+- O binário `iroh-ssh` do servidor (x86_64/aarch64), o `iroh-ssh.exe` do
+  Windows e o `iroh-ssh` do Linux (x86_64/aarch64) têm **SHA-256 fixado**
+  nos scripts; download com checksum divergente é abortado.
 - O `iroh-ssh` no servidor roda como usuário de sistema sem login
   (`rptiroh`) e só encaminha conexões para o `sshd` local; não expõe nenhum
   outro serviço.
 - No modo P2P, o serviço de inscrição escuta apenas em `127.0.0.1:8443`; no
-  Windows o acesso é feito via túnel SSH local usando a chave de inscrição.
+  cliente (Windows ou Linux) o acesso é feito via túnel SSH local usando a
+  chave de inscrição.
 - A chave SSH de inscrição (`rpenroll`) é restrita duas vezes:
   `authorized_keys` com `restrict,port-forwarding,permitopen="127.0.0.1:8443"`
   e bloco `Match User rpenroll` no `sshd_config` com `ForceCommand nologin`,
@@ -524,32 +695,37 @@ Se publicar em outro usuário, repositório ou branch, troque:
 - No `sshd_config`, `Match Group tunnelusers` aplica
   `AllowTcpForwarding remote`, `PermitOpen none`, `PermitTTY no` e
   `ForceCommand nologin`; `GatewayPorts no` garante bind apenas em loopback.
-- O script Windows nunca abre porta de entrada pública; o SOCKS5 local escuta
-  apenas em `127.0.0.1` e a conexão SSH é sempre de saída.
-- A chave privada no Windows recebe ACL restrita (`icacls`); a chave
-  temporária de inscrição também é restrita e apagada ao final.
+- Os clientes Windows e Linux nunca abrem porta de entrada pública; o SOCKS5
+  local escuta apenas em `127.0.0.1` e a conexão SSH é sempre de saída.
+- A chave privada no Windows recebe ACL restrita (`icacls`) e no Linux fica
+  em `~/.ssh/tunnel_key` com modo `600`; a chave temporária de inscrição
+  também é restrita (modo `600` no Linux) e apagada ao final.
 - O setup do servidor faz backup do `sshd_config` antes de alterar e restaura
   se a validação falhar.
-- Tokens e chaves privadas ficam somente no servidor (root, modo 600) e no
-  Windows; os scripts públicos do GitHub não contêm segredos.
+- Tokens e chaves privadas ficam somente no servidor (root, modo 600) e nas
+  máquinas hospedeiras; os scripts públicos do GitHub não contêm segredos.
 
 ## Limitações
 
-- No modo P2P Iroh, servidor e Windows precisam sair para a internet em
-  UDP/QUIC. Redes que bloqueiam todo UDP de saída podem impedir a conexão;
-  nesse caso use o modo direto HTTPS (com `8443/tcp` acessível) ou o modo
-  manual.
+- No modo P2P Iroh, o servidor e a máquina hospedeira (Windows ou Linux)
+  precisam sair para a internet em UDP/QUIC. Redes que bloqueiam todo UDP de
+  saída podem impedir a conexão; nesse caso use o modo direto HTTPS (com
+  `8443/tcp` acessível) ou o modo manual.
 - O Iroh depende dos relays públicos de travessia de NAT (sem cadastro).
   Se estiverem fora do ar ou inacessíveis na sua rede, a conexão pode falhar
   temporariamente e o cliente tenta reconectar a cada ~10 s.
 - O convite é compartilhado entre as máquinas que você registrar: quem o
   tiver consegue criar usuários SSH restritos até o limite de máquinas ou até
   você rodar `remote-proxy invite --rotate`. Trate o convite como segredo.
-- Se duas máquinas usarem o mesmo nome de computador, a segunda recebe sufixo
-  (`_2`, `_3`, ...) automaticamente.
+- Se duas máquinas usarem o mesmo nome de computador (hostname), a segunda
+  recebe sufixo (`_2`, `_3`, ...) automaticamente.
 - Recomenda-se `fail2ban` no servidor para mitigar brute-force no SSH.
+- No Linux, o autostart usa o systemd de usuário; sem ele (containers, WSL
+  sem systemd), o túnel roda em segundo plano, mas precisa ser iniciado
+  manualmente após reiniciar a máquina.
 - Para trocar a chave de uma máquina, apague `%USERPROFILE%\.ssh\tunnel_key*`
-  no Windows e rode o setup novamente com um convite válido; o servidor
-  mantém a mesma porta e revoga a chave antiga.
+  no Windows ou `~/.ssh/tunnel_key*` no Linux (parando antes o túnel com
+  `tunnel.sh --stop`) e rode o setup novamente com um convite válido; o
+  servidor mantém a mesma porta e revoga a chave antiga.
 
 Detalhes sobre as chaves em [docs/gerando_chaves.md](docs/gerando_chaves.md).

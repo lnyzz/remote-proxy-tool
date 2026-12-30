@@ -2,9 +2,9 @@
 
 Existem três tipos de chave/identidade no `remote-proxy-tool`:
 
-1. **Chave SSH de cada máquina Windows** (`tunnel_key`): garante que cada
-   máquina só abre a porta remota autorizada para ela. Nunca reutilize a
-   mesma chave privada em duas máquinas.
+1. **Chave SSH de cada máquina hospedeira (Windows ou Linux)** (`tunnel_key`):
+   garante que cada máquina só abre a porta remota autorizada para ela.
+   Nunca reutilize a mesma chave privada em duas máquinas.
 2. **Identidade Iroh do servidor** (`/etc/tunnel-tool/iroh/irohssh_ed25519*`):
    define o Endpoint ID P2P do servidor. É persistente; não é uma senha e não
    precisa ser trocada em uso normal.
@@ -21,24 +21,33 @@ No servidor, gere o convite:
 remote-proxy invite
 ```
 
-No Windows, execute a linha mostrada (contém o token, o Endpoint ID do Iroh
-e a chave de inscrição restrita):
+Na máquina escolhida, execute a linha mostrada (contém o token, o Endpoint
+ID do Iroh e a chave de inscrição restrita) — no Windows PowerShell:
 
 ```powershell
 $env:REMOTE_PROXY_INVITE='...'; iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
 ```
 
+ou no Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/linux/setup.sh | REMOTE_PROXY_INVITE='...' bash
+```
+
 O setup do cliente gera automaticamente, se ainda não existir:
 
-- `%USERPROFILE%\.ssh\tunnel_key` — chave **privada** (fica só nesta máquina)
-- `%USERPROFILE%\.ssh\tunnel_key.pub` — chave **pública**
+- no Windows: `%USERPROFILE%\.ssh\tunnel_key` (privada) e
+  `%USERPROFILE%\.ssh\tunnel_key.pub` (pública);
+- no Linux: `~/.ssh/tunnel_key` (privada, modo 600) e
+  `~/.ssh/tunnel_key.pub` (pública).
 
-Para se registrar, o setup baixa o `iroh-ssh.exe` (checksum SHA-256
-verificado), grava a chave de inscrição do convite em um arquivo temporário
-com ACL restrita, abre um encaminhamento SSH local via P2P (`iroh-ssh proxy
-<EndpointId>`) até `127.0.0.1:8443` do servidor, envia a chave pública da
-máquina pelo HTTPS com certificado fixado e **apaga a chave temporária**.
-A chave privada `tunnel_key` nunca sai do Windows.
+Para se registrar, o setup baixa o `iroh-ssh` (`iroh-ssh.exe` no Windows;
+`iroh-ssh` no Linux, x86_64/aarch64) com checksum SHA-256 verificado, grava
+a chave de inscrição do convite em um arquivo temporário restrito (ACL no
+Windows, modo 600 no Linux), abre um encaminhamento SSH local via P2P
+(`iroh-ssh proxy <EndpointId>`) até `127.0.0.1:8443` do servidor, envia a
+chave pública da máquina pelo HTTPS com certificado fixado e **apaga a
+chave temporária**. A chave privada `tunnel_key` nunca sai da máquina.
 
 ## Opção 2 — Manual pelo setup (sem convite)
 
@@ -48,11 +57,21 @@ Rode no Windows:
 iex (irm https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/windows/setup.ps1)
 ```
 
-O modo manual usa SSH direto (sem Iroh): o Windows precisa alcançar o
-`sshd` do servidor. Ou gere a chave manualmente:
+ou no Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lnyzz/remote-proxy-tool/main/linux/setup.sh | bash
+```
+
+O modo manual usa SSH direto (sem Iroh): a máquina hospedeira precisa
+alcançar o `sshd` do servidor. Ou gere a chave manualmente:
 
 ```powershell
+# Windows
 ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\tunnel_key" -C "tunnel-notebook-casa"
+
+# Linux
+ssh-keygen -t ed25519 -f ~/.ssh/tunnel_key -C "tunnel-notebook-casa"
 ```
 
 Copie o conteúdo do `.pub` e registre no servidor:
@@ -63,13 +82,15 @@ remote-proxy add <hostname> <porta> '<chave-publica>'
 
 Se estiver rodando o setup com PowerShell 7, o próprio script já usa a forma
 correta de passar argumentos vazios/com espaços; no Windows PowerShell 5.1
-ele usa a mesma regra de aspas do Windows (`ConvertTo-WinArg`).
+ele usa a mesma regra de aspas do Windows (`ConvertTo-WinArg`). No Linux, o
+`setup.sh` pode ser executado com `--non-interactive` e os valores passados
+por opções (`--server-host`, `--server-user`, `--ssh-port`, `--remote-port`).
 
 ## Opção 3 — Gerar no servidor Linux e distribuir a privada
 
-Só recomendado se você confia no canal de transporte da chave privada até o
-Windows (ex.: você mesmo está copiando localmente, nunca por e-mail ou chat
-sem criptografia).
+Só recomendado se você confia no canal de transporte da chave privada até a
+máquina hospedeira (ex.: você mesmo está copiando localmente, nunca por
+e-mail ou chat sem criptografia).
 
 ```bash
 ssh-keygen -t ed25519 -f /tmp/notebook-casa_key -C "tunnel-notebook-casa" -N ""
@@ -78,7 +99,9 @@ remote-proxy add notebook-casa 10001 /tmp/notebook-casa_key.pub
 
 Isso gera `/tmp/notebook-casa_key` (privada) e `/tmp/notebook-casa_key.pub`
 (pública). Copie a privada manualmente para o Windows em
-`%USERPROFILE%\.ssh\tunnel_key` e depois **apague a cópia da privada do servidor**.
+`%USERPROFILE%\.ssh\tunnel_key` (ACL restrita) ou para o Linux em
+`~/.ssh/tunnel_key` (modo 600) e depois **apague a cópia da privada do
+servidor**.
 
 ## Rotacionar o convite (token + chave de inscrição)
 
@@ -142,10 +165,18 @@ máquinas). O valor também pode ser definido no próximo setup com
 
 Role a chave de uma máquina específica (mantendo a mesma porta):
 
-1. No Windows:
+1. Pare o túnel e apague a chave da máquina:
+
+   No Windows:
    ```powershell
+   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.tunnel-tool\tunnel.ps1" -Stop
    Remove-Item "$env:USERPROFILE\.ssh\tunnel_key*" -Force
-   Stop-Process -Name ssh -ErrorAction SilentlyContinue
+   ```
+
+   No Linux:
+   ```bash
+   ~/.tunnel-tool/tunnel.sh --stop
+   rm -f ~/.ssh/tunnel_key ~/.ssh/tunnel_key.pub
    ```
 2. Rode o setup novamente com um **convite válido** (se o anterior foi
    rotacionado, use o convite novo). Se estiver no modo manual, copie a nova
@@ -164,8 +195,9 @@ novamente. Se fizer isso, **todos os convites atuais ficam inválidos** (o
 Endpoint ID antigo some); gere um convite novo e rode o setup nas máquinas
 que ainda não estiverem registradas com a chave própria. As máquinas já
 registradas precisam atualizar o `IrohEndpointId`/`ServerHost` no
-`config.json` (ou rode o setup novamente com o convite novo; a chave da
-máquina é preservada se você não a apagar).
+`config.json` (Windows) ou `IROH_ENDPOINT_ID`/`SERVER_HOST` no `config.env`
+(Linux) — ou rode o setup novamente com o convite novo; a chave da máquina
+é preservada se você não a apagar.
 
 ## Boas práticas
 
